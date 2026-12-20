@@ -92,6 +92,10 @@
       <div id="profile-box"></div>
     </section>
     <section class="panel">
+      <h2>Koostööraport</h2>
+      <div id="report-box"></div>
+    </section>
+    <section class="panel">
       <h2>Tõendid (events)</h2>
       <div class="list" id="events-list"></div>
     </section>
@@ -351,6 +355,37 @@
     } catch (err) { showError(box, err); }
   }
 
+  async function loadReport() {
+    const box = $("report-box");
+    try {
+      const d = await api("/api/report?since=7d");
+      const c = d.counts || {};
+      const f = d.friction || {};
+      const children = [
+        el("div", { class: "meta", text: "Aken: " + d.since + " · sessioonid " + (c.sessions || 0) + " · tagasiside " + (c.feedback || 0) }),
+        kv([
+          ["Otsused", "aktiivseid " + (c.decisions_active || 0)],
+          ["Õppetunnid", "kinnitatud " + (c.lessons_confirmed || 0) + " · vaidlustatud " + (c.lessons_disputed || 0) + " · kandidaadid " + (c.lessons_candidates || 0)],
+          ["Rewind undo", String(c.rewind_undo || 0)],
+          ["Friction score", "keskmine " + (f.average_score ?? 0) + " · mediaan " + (f.median_score ?? 0) + " (sessioone " + (f.sessions || 0) + ")"],
+        ]),
+      ];
+      const comps = Object.entries(f.components || {});
+      if (comps.length) {
+        children.push(el("h3", { text: "Friction komponendid" }));
+        children.push(el("div", { class: "list" }, ...comps.map(([name, comp]) =>
+          el("div", { class: "item" }, el("div", { class: "row" },
+            el("strong", { text: name }),
+            chip("count " + (comp.total_count ?? 0)),
+            chip("avg " + (comp.average_score ?? 0), "warn"),
+            el("span", { class: "meta", text: "kaal " + (comp.weight ?? "—") })
+          ))
+        )));
+      }
+      box.replaceChildren(...children);
+    } catch (err) { showError(box, err); }
+  }
+
   async function refreshAll() {
     $("updated-at").textContent = new Date().toLocaleTimeString("fi-FI", { hour12: false });
     try {
@@ -362,6 +397,7 @@
       loadSnapshots(selectedSession),
       loadDecisions(),
       loadProfile(),
+      loadReport(),
       loadUnderstanding(),
       loadEvents(),
       loadSync(),

@@ -6,7 +6,7 @@ Kohalik, sõltuvusteta (Python stdlib + õhuke OpenCode 2 V2 plugin) järjepidev
 |---|---|
 | **Memo** | mälu ja püsivad eelistused (`memo pref`, FTS5, `<memo-context>`) |
 | **Rewind** | failide eelnevad seisud ja `undo`/`restore` |
-| **Evolve** | **tööharud (workstreams), sessiooni snapshotid, otsused, git/rewind usaldus**, idempotentne memo-outbox, identiteet/profiil ja Shared Understanding, lokaalne read-only web; etapp 3+: õppetunnid ja strateegiad |
+| **Evolve** | **tööharud (workstreams), sessiooni snapshotid, otsused, git/rewind usaldus**, idempotentne memo-outbox, identiteet/profiil ja Shared Understanding, tagasiside → õppetunnid (kinnitamine CLI-s), lokaalne read-only web ja koostööraport; etapp 4+: strateegiad |
 | **AGENTS.md** | stabiilsed, selgesõnalised reeglid (Evolve ei muuda) |
 
 Evolve suhtleb Memo ja Rewindiga ainult nende CLI-de (`--json`) kaudu ning hoiab oma SQLite hoidlat `~/.local/share/evolve/evolve.db` (0700/0600, WAL). Täpne spetsifikatsioon: [`docs/architecture.md`](docs/architecture.md).
@@ -35,7 +35,8 @@ Lisa `"/home/rk/.config/opencode/evolve.md"` faili `~/.config/opencode/opencode.
 - **Snapshotid:** automaatselt `session.execution.succeeded`/`session.idle` (debounce 2 s, min vahe 10 s), perioodiliselt 30 s järel kui aktiivsus muutus, kohe `compaction`/`deleted`/`shutdown`/`disposed` puhul; lisaks käsitsi `evolve snapshot`. Snapshot hoiab objektiivi, `completed/pending/blocked`, `next_action`, git branch/commit/clean/dirty + **`dirty_fingerprint`** (SHA-256 diff'ist + untracked sisuhash'idest), rewind checkpointi ja puudutatud failid. Muutmata sisu puhul uut rida ei teki. **Plaanita snapshot** (lugemissessioon ilma `update_session_state`/`todowrite`-ta, `has_plan=0`) ei kirjuta üle tööharu osuteid ega `next_action`'i; resume/compaction eelistavad viimast plaanilist snapshoti (`has_plan=1`).
 - **Compaction:** `session.hook("compaction")` lisab `event.system`-i lühikese „Preserve this working state…“ juhise (`evolve _compaction_state`) ning `session.compaction.ended` märgib sessiooni uuesti süstimiseks (`mode=compaction`).
 - **Trust:** `high` (git verified — HEAD/branch/puu või dirty_fingerprint kattub), `medium` (unverified — nt pole git-andmeid), `low` (changed since snapshot — HEAD/puu muutus või uuem rewind checkpoint; `verify files`). Ei ole absoluutne tõde, vaid aus vihje.
-- **Tööriist `evolve`** (native, `codemode: false`): `get_identity`, `get_context`, `get_project_state`, `get_session_resume`, `get_decisions`, `start_workstream`, `attach_workstream`, `update_workstream`, `record_decision`, `update_session_state`. Kõrge riskiga tegevused (kinnitamine, rollback, `forget`, `disable`, learning off) **ei ole** tööriistas — ainult CLI-s.
+- **Tööriist `evolve`** (native, `codemode: false`): `get_identity`, `get_context`, `get_project_state`, `get_session_resume`, `get_decisions`, `start_workstream`, `attach_workstream`, `update_workstream`, `record_decision`, `update_session_state`, `record_feedback`, `get_evolution_report`. Kõrge riskiga tegevused (õppetundide kinnitamine/tagasilükkamine, rollback, `forget`, `disable`, learning off, Shared Understanding) **ei ole** tööriistas — ainult CLI-s.
+- **Tagasiside ja õppetunnid (etapp 3):** `feedback add` salvestab kategoriseeritud tagasiside (salatite filtriga; valikuline `--lesson ID --effect supports|contradicts`); `rewind.undo` loob automaatse `unclassified` mustandi (`source=auto`, `requires_validation=1`), mis kunagi ise reegliks ei saa. `reflect` grupeerib `key=<category>.<reason>` ja loob kandidaadi alles siis, kui muster kordub **≥2 eri ülesandes ja ≥2 eri sessioonis** (`learning.recurrence_*`); sama key võib olla üheaegselt globaalne ja projektipõhine või eri projektides eraldi. Kasutaja kinnitab/tagasilükkab CLI-ga: `learn confirm` (disputed korral kohustuslik `--statement`) lisab tõendi, versioonib profiili ja sünkroonib memo `evolve-<key>` eelistuse outbox'i kaudu; `learn reject` eemaldab varem kinnitatud reegli memo pref'i (`pref_remove`). Vastuoluline signaal → `disputed` (memo pref jääb puutumata, kontekstis hoiatus). Plugin teeb `idle`/`execution`/`shutdown`/`deleted` korral harva automaatse `reflect`-i (rate-limit `EVOLVE_REFLECT_MIN_INTERVAL_MS`, vaikimisi 60 s; `learning off` → no-op; Memosse ei kirjutata).
 - **`/evolve` käsk:** kuvab vestluses kompaktse resume/status-kaardi (`delivery:"steer", resume:false`).
 - **Telemeetria vs tõendid:** lühiajaline telemeetria (nt kasutajapäringu lühilõige, tool-sündmused, `context.injected`, sync-katsed) on `telemetry` tabelis lühikese säilitusega; pikaajalised tõendid (`events`: `rewind.undo`, otsused, hiljem õppetunnid; `decisions`) säilivad kaua. Mõlemad läbivad salatite filtri. Plugin puhverdab sündmused ja saadab `evolve _ingest` kaudu (5 s / 20 sündmuse / sessiooni lõpu kohta).
 
@@ -90,31 +91,42 @@ evolve disable [--project] [--cwd DIR] [--json]
 evolve enable [--project] [--cwd DIR] [--json]
 evolve web [--port 8791] [--host 127.0.0.1] [--no-open]
 
+# tagasiside, Reflection ja õppetunnid (etapp 3)
+evolve feedback add --category C --signal positive|negative|neutral --reason SLUG [--summary TEXT] [--session ID] [--source agent|user|auto] [--task-id ID] [--lesson ID --effect supports|contradicts] [--cwd DIR] [--json]
+evolve feedback list [--session ID] [--category C] [--limit N] [--json]
+evolve reflect [--session ID] [--cwd DIR] [--json]   # automaatne reflect pluginast; CLI-s käsitsi
+evolve learn candidates [--json]                     # candidate + disputed (vajavad ülevaatamist)
+evolve learn list [--status STATUS] [--scope global|project] [--key KEY] [--json]
+evolve learn show ID [--json]                        # tekst, loendurid, tõendite loend
+evolve learn confirm ID [--statement "…"] [--global|--project] [--cwd DIR] [--json]  # CLI-only; disputed nõuab --statement
+evolve learn reject ID --reason "…" [--cwd DIR] [--json]                            # CLI-only; pref_remove kui varem kinnitatud
+evolve report [--since 7d|24h|all] [--cwd DIR] [--json]  # koond + Collaboration Friction Score komponendid
+
 # memo sync outbox (idempotentne, reconciler'iga)
 evolve sync [--force] [--check] [--cwd DIR] [--json]
 ```
 
 ### Read-only web (`evolve web`)
 
-`evolve web` käivitab lokaalse kirjutuskaitstud liidese aadressil `http://127.0.0.1:8791` (ainult `GET`; kõik muud meetodid → 405, tundmatu tee → 404). See näitab identiteeti ja profiiliversioone, sessioone, snapshote, otsuseid, sündmusi, Shared Understandingut ja selle ajalugu, memo eelistusi/õppetunde (`profile`) ning sync-op'ide seisu. Väliseid ressursse ei laadita (inline CSS/JS, CSP, kasutajaandmed ainult `textContent` kaudu). Muudatused tehakse ainult CLI või agendi tööriistaga. API: `/api/overview`, `/api/sessions`, `/api/snapshots`, `/api/decisions`, `/api/events`, `/api/understanding`, `/api/profile`, `/api/sync`, `/api/live`.
+`evolve web` käivitab lokaalse kirjutuskaitstud liidese aadressil `http://127.0.0.1:8791` (ainult `GET`; kõik muud meetodid → 405, tundmatu tee → 404). See näitab identiteeti ja profiiliversioone, sessioone, snapshote, otsuseid, sündmusi, Shared Understandingut ja selle ajalugu, memo eelistusi/õppetunde (`profile`), koostööraportit (Collaboration Friction Score komponendid) ning sync-op'ide seisu. Väliseid ressursse ei laadita (inline CSS/JS, CSP, kasutajaandmed ainult `textContent` kaudu). Muudatused tehakse ainult CLI või agendi tööriistaga. API: `/api/overview`, `/api/sessions`, `/api/snapshots`, `/api/decisions`, `/api/events`, `/api/understanding`, `/api/profile`, `/api/sync`, `/api/report`, `/api/live`.
 
 ### Sync outbox (`sync_operations`)
 
-Memo ja Evolve on kaks sõltumatut SQLite hoidlat. Kõik memo-kirjutused (õppetundide kinnitamine/tagasilükkamine etapis 3, `rollback-profile` etapis 2) käivad läbi `sync_operations` outbox'i: olekud `pending → applied / failed / reconciled`. `run_sync()` kontrollib enne kirjutamist `memo pref list --json --cwd …` reconciler'iga, kas soovitud olek on memos juba olemas (krahv katkestuse korral → `reconciled` ilma teise kirjutuseta), täidab `memo pref set/remove`, kordab `failed` op'e backoff'iga (`sync.retry_backoff_seconds`, vaikimisi `[5, 30, 300]`) ja on `--force`/korduskutsetel ohutu. `evolve status` ja `<evolve-context>` näitavad ootel/ebaõnnestunud op'e; kasutaja käivitab `evolve sync`. `rollback-profile`-iga tehtud reeglimuudatused ja memos tehtud pref_set/pref_remove opid kajastuvad `lessons.memo_key`/`memo_sync_state` veergudes (ka pärast hilisemat `evolve sync`-i).
+Memo ja Evolve on kaks sõltumatut SQLite hoidlat. Kõik memo-kirjutused (`learn confirm/reject`, `rollback-profile`, `forget --project`) käivad läbi `sync_operations` outbox'i: olekud `pending → applied / failed / reconciled`. `run_sync()` kontrollib enne kirjutamist `memo pref list --json --cwd …` reconciler'iga, kas soovitud olek on memos juba olemas (krahv katkestuse korral → `reconciled` ilma teise kirjutuseta), täidab `memo pref set/remove`, kordab `failed` op'e backoff'iga (`sync.retry_backoff_seconds`, vaikimisi `[5, 30, 300]`) ja on `--force`/korduskutsetel ohutu. `evolve status` ja `<evolve-context>` näitavad ootel/ebaõnnestunud op'e; kasutaja käivitab `evolve sync`. `rollback-profile`-iga tehtud reeglimuudatused ja memos tehtud pref_set/pref_remove opid kajastuvad `lessons.memo_key`/`memo_sync_state` veergudes (ka pärast hilisemat `evolve sync`-i).
 
 ## Hoidla ja seadistus
 
 - Hoidla: `EVOLVE_HOME` või `~/.local/share/evolve` (0700), `evolve.db` (0600, WAL, `flock` alglaadimine).
-- Keskkond: `EVOLVE_BIN` (plugin, vaikimisi `/home/rk/.local/bin/evolve`), `EVOLVE_CONTEXT_BUDGET` (1500, 300–4000), `EVOLVE_DISABLED=1` (kõik plugina hookid no-op), `MEMO_BIN`, `REWIND_BIN`; testides `MEMO_HOME`, `REWIND_HOME`, `EVOLVE_HOME`.
-- Seadistused `settings` tabelis: `learning.enabled` (true), `learning.recurrence_sessions` (2), `learning.recurrence_tasks` (2), `snapshot.interval_seconds` (30), `snapshot.debounce_seconds` (2), `snapshot.min_interval_seconds` (10), `snapshot.keep_per_session` (20), `telemetry.retention_days` (14), `events.retention_days` (365), `sync.retry_backoff_seconds` (`[5, 30, 300]`), `project.disabled` (false). Plugin'i ajastite testülekirjutused: `EVOLVE_SNAPSHOT_DEBOUNCE_MS`, `EVOLVE_SNAPSHOT_MIN_INTERVAL_MS`, `EVOLVE_SNAPSHOT_INTERVAL_MS`, `EVOLVE_INGEST_DEBOUNCE_MS`.
-- Hoidla skeem (`user_version=3`, etapid 1–2): `identities`, `identity_versions` (profiili hetktõmmised `identity`+`rules`), `projects`, `workstreams`, `sessions`, `session_snapshots` (sh `has_plan`), `decisions`, `feedback`, `lessons`, `lesson_evidence` (etapi 3 tabelid, v3-s juba loodud), `events`, `telemetry`, `sync_operations`, `project_understanding(_versions)`, `settings`.
+- Keskkond: `EVOLVE_BIN` (plugin, vaikimisi `/home/rk/.local/bin/evolve`), `EVOLVE_CONTEXT_BUDGET` (1500, 300–4000), `EVOLVE_REFLECT_MIN_INTERVAL_MS` (plugin auto-reflect rate-limit, 60000), `EVOLVE_DISABLED=1` (kõik plugina hookid no-op), `MEMO_BIN`, `REWIND_BIN`; testides `MEMO_HOME`, `REWIND_HOME`, `EVOLVE_HOME`.
+- Seadistused `settings` tabelis: `learning.enabled` (true), `learning.recurrence_sessions` (2), `learning.recurrence_tasks` (2), `snapshot.interval_seconds` (30), `snapshot.debounce_seconds` (2), `snapshot.min_interval_seconds` (10), `snapshot.keep_per_session` (20), `telemetry.retention_days` (14), `events.retention_days` (365), `sync.retry_backoff_seconds` (`[5, 30, 300]`), `project.disabled` (false). Plugin'i ajastite testülekirjutused: `EVOLVE_SNAPSHOT_DEBOUNCE_MS`, `EVOLVE_SNAPSHOT_MIN_INTERVAL_MS`, `EVOLVE_SNAPSHOT_INTERVAL_MS`, `EVOLVE_INGEST_DEBOUNCE_MS`, `EVOLVE_REFLECT_MIN_INTERVAL_MS`.
+- Hoidla skeem (`user_version=3`, etapid 1–3): `identities`, `identity_versions` (profiili hetktõmmised `identity`+`rules`), `projects`, `workstreams`, `sessions`, `session_snapshots` (sh `has_plan`), `decisions`, `feedback`, `lessons`, `lesson_evidence`, `events`, `telemetry`, `sync_operations`, `project_understanding(_versions)`, `settings`.
 
 ## Testid
 
 ```bash
 cd ~/projektid/evolve
-/usr/bin/python3 -m unittest discover -s tests -v     # 35 testi (tests/test_evolve.py) + 2 testi (tests/test_web.py) = 37
-bun test ./tests/test_plugin.ts                      # 14 testi (plugin/evolve.ts)
+/usr/bin/python3 -m unittest discover -s tests -v     # 42 testi (tests/test_evolve.py) + 2 testi (tests/test_web.py) = 44
+bun test ./tests/test_plugin.ts                      # 16 testi (plugin/evolve.ts)
 ```
 
 Testid kasutavad ajutist `EVOLVE_HOME`/`MEMO_HOME`/`REWIND_HOME` ja ajutisi git-hoidlaid ega puutu päris andmeid. Regressioon:
@@ -128,7 +140,7 @@ cd ~/projektid/rewind && /usr/bin/python3 -m unittest discover -s tests -v && bu
 
 - **Etapp 1 (valmis):** workstreamid, snapshotid, otsused, trust/drift + `dirty_fingerprint`, kontekst ja compaction, sync-outbox'i mootor + reconciler, plugin + testid.
 - **Etapp 2 (valmis):** identiteedi versioonimine/export/history + `rollback-profile` (outbox + reconciler), Shared Understanding CLI (`evolve understanding …`), `evolve profile`, `evolve web` (read-only), `learning on/off`, `disable/enable [--project]`, skeem v3.
-- **Etapp 3:** tagasiside, Reflection/õppetunnid (toetav/vastuoluline tõend → `disputed`), memo pref kinnitus/tagasilükkamine läbi outbox'i, Collaboration Friction Score.
+- **Etapp 3 (valmis):** tagasiside (`feedback add/list`), automaatne `rewind.undo` mustand, Reflection Engine (`reflect`, recurrence-lävendid, skoop-põhine `lessons.key`, rejected-kaitse), vastuoluline tõend → `disputed`, `learn candidates/list/show/confirm/reject` (memo pref outbox'i kaudu, confirm lisab `user_confirmation` ja profiiliversiooni), kontekstis kinnitatud/vaidlustatud õppetunnid ja kandidaadiloend, `report` + Collaboration Friction Score komponendid, plugin `record_feedback`/`get_evolution_report` + rate-limited auto-reflect, `/api/report` web-vaade.
 - **Etapp 4:** tingimuslikud strateegiad (`applicable_when`/`avoid_when`), opt-in A/B eksperiment, kontekstipõhine raport.
 - **Etapp 5:** Experience Network (kohalik eksport/import `untrusted`, võrk hiljem).
 
@@ -137,6 +149,7 @@ Täpsem: [`docs/architecture.md`](docs/architecture.md), hindamise juhend [`docs
 ## Tõrkeotsing
 
 - **`evolve: command not found`** — lisa `~/.local/bin` PATH-i või kasuta `~/.local/bin/evolve`.
+- **Õppetunnid ei ilmu konteksti** — kinnitatud õppetund peab olema `evolve learn confirm ID`-iga kinnitatud; vaata `evolve learn list` ja `evolve profile`; `disputed` kuvatakse hoiatusena. Kui `learning off`, siis `reflect` ei loo uusi kandidaate (olemasolevad kinnitatud reeglid jäävad).
 - **Plokki ei tule** — vaata, kas plugin laaditi (`grep "evolve.ts" ~/.local/share/opencode/log/opencode.log`); kontrolli käsitsi `evolve _context --session ses_test --mode first --query "test"` ja `evolve resume`; uues projektis ilma tööharude/otsusteta on plokk õigesti tühi.
 - **Plugin ei reageeri kohe pärast muudatust** — `plugin/evolve.ts` on paigaldatud koopiana; käivita `./install.sh` uuesti.
 - **Trust on `low` ootamatult** — kontrolli `git status`/HEAD muutust ja `rewind list --path <projekt>`; see on kavatsuslik signaal `verify files`.

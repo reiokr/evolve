@@ -193,6 +193,7 @@ describe("registration", () => {
     for (const action of [
       "get_identity", "get_context", "get_project_state", "get_session_resume", "get_decisions",
       "start_workstream", "attach_workstream", "update_workstream", "record_decision", "update_session_state",
+      "record_feedback", "get_evolution_report",
     ]) {
       expect(schema.properties.action.enum).toContain(action);
     }
@@ -200,6 +201,7 @@ describe("registration", () => {
       expect(schema.properties.action.enum).not.toContain(forbidden);
     }
     expect(evolveTool.description).toContain("record_decision");
+    expect(evolveTool.description).toContain("record_feedback");
     expect(evolveTool.description).toContain("workstream");
     expect(mock.hooks.context?.length).toBe(1);
     expect(mock.hooks.title?.length).toBe(1);
@@ -454,6 +456,63 @@ describe("tool hooks, snapshots and events", () => {
     expect(JSON.parse(row.payload_json).excerpt).toContain("unique-text-123");
     expect(queryAll("SELECT id FROM telemetry WHERE source_event_id LIKE 'msg:ses_tel:m_tel_1'").length).toBe(1);
     expect(queryAll("SELECT id FROM events WHERE session_id='ses_tel'").length).toBe(0);
+  });
+});
+
+describe("feedback and automatic reflection", () => {
+  test("record_feedback and get_evolution_report tool actions round-trip and validate", async () => {
+    const ctx = { sessionID: "ses_fb_tool" };
+    for (const args of [
+      { action: "record_feedback" },
+      { action: "record_feedback", category: "planning", signal: "negative" },
+      { action: "record_feedback", category: "bogus", signal: "negative", reason: "x" },
+      { action: "record_feedback", category: "planning", signal: "bad", reason: "x" },
+      { action: "record_feedback", category: "planning", signal: "negative", reason: "x", effect: "supports" },
+      { action: "record_feedback", category: "planning", signal: "negative", reason: "x", lesson_id: -1 },
+    ]) {
+      const res = await evolveTool.execute(args, ctx);
+      expect(res.content).toContain("evolve:");
+    }
+    const res = await evolveTool.execute({
+      action: "record_feedback", category: "planning", signal: "negative", reason: "plan-before-edit",
+      summary: "Agent started editing before planning", task_id: "tool-fb-task",
+    }, ctx);
+    expect(res.metadata.exitCode).toBe(0);
+    expect(res.content).toContain("saved feedback #");
+    const row = queryAll("SELECT * FROM feedback WHERE session_id='ses_fb_tool' ORDER BY id DESC")[0];
+    expect(row.source).toBe("agent");
+    expect(row.category).toBe("planning");
+    expect(row.signal).toBe("negative");
+    expect(row.reason).toBe("plan-before-edit");
+    expect(row.summary).toBe("Agent started editing before planning");
+    expect(row.task_id).toBe("tool-fb-task");
+    const report = await evolveTool.execute({ action: "get_evolution_report" }, ctx);
+    expect(report.metadata.exitCode).toBe(0);
+    expect(report.content).toContain("Cooperation report");
+    expect(report.content).toContain("Collaboration Friction Score");
+    expect(report.content).toContain("corrections");
+  });
+
+  test("idle event triggers rate-limited automatic reflect without touching memo/lessons rules", async () => {
+    cliJson("feedback", "add", "--category", "workflow", "--signal", "negative", "--reason", "auto-reflect-test",
+      "--summary", "Keep automatic reflection candidates", "--session", "ses_auto_reflect_1", "--task-id", "AR1");
+    cliJson("feedback", "add", "--category", "workflow", "--signal", "negative", "--reason", "auto-reflect-test",
+      "--summary", "Keep automatic reflection candidates", "--session", "ses_auto_reflect_2", "--task-id", "AR2");
+    const oldMin = process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS;
+    process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS = "0";
+    try {
+      mock.pushEvent({ type: "session.idle", data: { sessionID: "ses_auto_reflect_2" } });
+      const lesson = await waitFor(() => queryAll(
+        "SELECT * FROM lessons WHERE key='workflow.auto-reflect-test' AND status='candidate'",
+      )[0]);
+      expect(lesson.scope).toBe("project");
+      expect(lesson.supporting_evidence).toBe(2);
+      // automatic reflection must not write memo preferences (no confirmed rule, no sync ops)
+      expect(queryAll("SELECT id FROM sync_operations WHERE payload_json LIKE '%auto-reflect-test%'").length).toBe(0);
+    } finally {
+      if (oldMin === undefined) delete process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS;
+      else process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS = oldMin;
+    }
   });
 });
 

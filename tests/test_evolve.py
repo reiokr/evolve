@@ -883,7 +883,7 @@ class IngestAndMaintenanceTests(EvolveTestBase):
         self.assertEqual(out2, {"telemetry": 0, "evidence": 0, "dropped": 0})
         conn = self.db()
         self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM telemetry WHERE session_id='ses_ing'").fetchone()["n"], 2)
-        ev_rows = conn.execute("SELECT * FROM events WHERE session_id='ses_ing'").fetchall()
+        ev_rows = conn.execute("SELECT * FROM events WHERE session_id='ses_ing' AND type='rewind.undo'").fetchall()
         self.assertEqual(len(ev_rows), 1)
         self.assertEqual(ev_rows[0]["type"], "rewind.undo")
         self.assertEqual(ev_rows[0]["project_id"] is not None, True)
@@ -892,10 +892,16 @@ class IngestAndMaintenanceTests(EvolveTestBase):
         )
         self.assertNotIn(secret, joined)
         self.assertIn("[redacted]", joined)
+        # rewind.undo evidence also creates one unclassified automatic feedback draft (requires validation)
+        draft = conn.execute("SELECT * FROM feedback WHERE session_id='ses_ing'").fetchall()
+        self.assertEqual(len(draft), 1)
+        self.assertEqual((draft[0]["source"], draft[0]["category"], draft[0]["signal"],
+                          draft[0]["reason"], draft[0]["requires_validation"]),
+                         ("auto", "unclassified", "negative", "rewind_undo", 1))
         conn.close()
         # events CLI lists only evidence, never telemetry
         evs = self.evolve_json("events", "--session", "ses_ing")
-        self.assertEqual([e["type"] for e in evs], ["rewind.undo"])
+        self.assertEqual({e["type"] for e in evs}, {"rewind.undo", "feedback.recorded"})
         # invalid line is dropped without failing
         bad = json.loads(self.evolve("_ingest", input_text="{not json}\n").stdout)
         self.assertEqual(bad["dropped"], 1)
@@ -1470,6 +1476,523 @@ class Phase2Tests(EvolveTestBase):
         prof = self.evolve_json("profile", cwd=self.work, env_extra={"EVOLVE_HOME": str(fresh)})
         self.assertEqual(len(prof["lessons"]["confirmed"]), 1)
         self.assertEqual(prof["understanding"]["vision"], "Export vision")
+
+
+class Phase3Tests(EvolveTestBase):
+    def _session(self, sid: str, cwd: Path | None = None) -> None:
+        self.evolve_json("session", "update", "--session", sid, "--objective", f"Task {sid}", cwd=cwd)
+
+    def _fb(self, *, category: str, reason: str, session: str | None = None, task_id: str | None = None,
+            signal: str = "negative", summary: str | None = None, source: str = "agent",
+            lesson: int | None = None, effect: str | None = None, cwd: Path | None = None) -> dict:
+        args = ["feedback", "add", "--category", category, "--signal", signal, "--reason", reason,
+                "--source", source]
+        if session:
+            args += ["--session", session]
+        if task_id:
+            args += ["--task-id", task_id]
+        if summary is not None:
+            args += ["--summary", summary]
+        if lesson is not None:
+            args += ["--lesson", str(lesson)]
+        if effect is not None:
+            args += ["--effect", effect]
+        return self.evolve_json(*args, cwd=cwd)
+
+    def _pref_body(self, key: str, cwd: Path | None = None) -> str | None:
+        work = str(cwd or self.work)
+        prefs = json.loads(self.memo("pref", "list", "--json", "--cwd", work).stdout)["preferences"]
+        root = os.path.realpath(work)
+        for p in prefs:
+            if p.get("key") == key and (p.get("scope") == "global" or
+                                         os.path.realpath(str(p.get("project_root") or "")) == root):
+                return p.get("body")
+        return None
+
+    def _candidate(self, key: str, *, category: str, reason: str, summary: str,
+                   project_cwd: Path | None = None, prefix: str = "cand") -> int:
+        cwd = project_cwd or self.work
+        self._fb(category=category, reason=reason, session=f"ses_{prefix}_1", task_id=f"{prefix}_t1",
+                 summary=summary, cwd=cwd)
+        self._fb(category=category, reason=reason, session=f"ses_{prefix}_2", task_id=f"{prefix}_t2",
+                 summary=summary, cwd=cwd)
+        out = self.evolve_json("reflect", "--session", f"ses_{prefix}_2", "--cwd", str(cwd), "--json")
+        for c in out["created"]:
+            if c["key"] == key and (project_cwd is not None or c["scope"] == "project"):
+                return int(c["id"])
+        raise AssertionError(f"candidate {key} not created: {out}")
+
+    def _seed_lesson(self, conn: sqlite3.Connection, project_id: int | None, key: str, statement: str,
+                     status: str, *, scope: str = "project", ts: float | None = None) -> int:
+        ts = ts if ts is not None else time.time() - 10
+        cur = conn.execute(
+            "INSERT INTO lessons(key,scope,project_id,statement,status,first_seen_ts,last_seen_ts,"
+            "confirmed_ts,rejected_ts,reject_reason,created_ts,updated_ts)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, scope, project_id if scope == "project" else None, statement, status, ts, ts,
+             ts if status == "confirmed" else None, ts if status == "rejected" else None,
+             "rejected" if status == "rejected" else None, ts, ts),
+        )
+        return int(cur.lastrowid)
+
+    def test_feedback_add_list_redaction_and_automatic_rewind_draft(self) -> None:
+        secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+        out = self._fb(category="scope_selection", reason="minimal-change", session="ses_fb1",
+                       task_id="task_fb1", summary=f"Prefer small diffs with password: {secret}")
+        self.assertEqual(out["source"], "agent")
+        self.assertEqual(out["key"], "scope_selection.minimal-change")
+        self.assertEqual(out["requires_validation"], 1)
+        self.assertNotIn(secret, out["summary"])
+        self.assertIn("[redacted]", out["summary"])
+        # validation errors
+        self.evolve("feedback", "add", "--category", "bogus", "--signal", "negative", "--reason", "x", expect=1)
+        self.evolve("feedback", "add", "--category", "other", "--signal", "maybe", "--reason", "x", expect=1)
+        self.evolve("feedback", "add", "--category", "other", "--signal", "negative", "--reason", "!!!", expect=1)
+        self.evolve("feedback", "add", "--category", "other", "--signal", "negative", "--reason", "x",
+                    "--effect", "supports", expect=1)
+        self.evolve("feedback", "add", "--category", "other", "--signal", "negative", "--reason", "x",
+                    "--lesson", "999", "--effect", "supports", expect=1)
+        listed = self.evolve_json("feedback", "list", "--session", "ses_fb1")
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["id"], out["id"])
+        # automatic rewind.undo draft is unclassified, requires validation, idempotent on re-ingest
+        ev_id = "auto_rw_1"
+        payload = json.dumps({
+            "stream": "evidence", "type": "rewind.undo", "ts": time.time(),
+            "session_id": "ses_fb1", "source_event_id": ev_id,
+            "payload": {"action": "undo", "paths": ["a.txt"], "token": secret},
+        }) + "\n"
+        ing = json.loads(self.evolve("_ingest", input_text=payload).stdout)
+        self.assertEqual(ing, {"telemetry": 0, "evidence": 1, "dropped": 0})
+        ing2 = json.loads(self.evolve("_ingest", input_text=payload).stdout)
+        self.assertEqual(ing2, {"telemetry": 0, "evidence": 0, "dropped": 0})
+        conn = self.db()
+        rows = conn.execute("SELECT * FROM feedback WHERE session_id='ses_fb1' ORDER BY id").fetchall()
+        self.assertEqual(len(rows), 2)
+        draft = rows[1]
+        self.assertEqual((draft["source"], draft["category"], draft["signal"], draft["reason"],
+                          draft["requires_validation"]), ("auto", "unclassified", "negative", "rewind_undo", 1))
+        self.assertEqual(draft["target_event_id"], int(conn.execute(
+            "SELECT id FROM events WHERE source_event_id=?", (ev_id,)).fetchone()["id"]))
+        self.assertEqual(draft["task_id"], "ses_fb1")
+        evs = conn.execute("SELECT type FROM events WHERE session_id='ses_fb1'").fetchall()
+        self.assertIn("feedback.recorded", {e["type"] for e in evs})
+        conn.close()
+
+    def test_reflect_recurrence_scope_auto_and_rejected(self) -> None:
+        self._session("s1"); self._session("s2"); self._session("s3")
+        # same task in two sessions: distinct_tasks=1 -> no candidate
+        self._fb(category="implementation_style", reason="minimal-change", session="s1", task_id="T1",
+                 summary="Prefer minimal changes")
+        self._fb(category="implementation_style", reason="minimal-change", session="s2", task_id="T1",
+                 summary="Prefer minimal changes")
+        r0 = self.evolve_json("reflect", "--session", "s2", "--cwd", str(self.work), "--json")
+        self.assertEqual(r0["created"], [])
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"], 0)
+        conn.close()
+        # second distinct task satisfies recurrence -> candidate
+        self._fb(category="implementation_style", reason="minimal-change", session="s3", task_id="T2",
+                 summary="Prefer minimal changes")
+        r1 = self.evolve_json("reflect", "--session", "s3", "--cwd", str(self.work), "--json")
+        self.assertEqual(len(r1["created"]), 1)
+        cand = r1["created"][0]
+        lid = int(cand["id"])
+        self.assertEqual(cand["key"], "implementation_style.minimal-change")
+        self.assertEqual(cand["scope"], "project")
+        show = self.evolve_json("learn", "show", str(lid))
+        l = show["lesson"]
+        self.assertEqual(l["status"], "candidate")
+        self.assertEqual((l["supporting_evidence"], l["contradicting_evidence"], l["distinct_tasks"],
+                          l["distinct_sessions"], l["distinct_projects"]), (3, 0, 2, 3, 1))
+        self.assertEqual(len(show["evidence"]), 3)
+        self.assertEqual(l["statement"], "Prefer minimal changes")
+        evs = self.evolve_json("events", "--type", "lesson.candidate_created")
+        self.assertEqual(len(evs), 1)
+        # idempotent second run
+        r1b = self.evolve_json("reflect", "--session", "s3", "--cwd", str(self.work), "--json")
+        self.assertEqual(r1b["created"], [])
+        self.assertEqual(r1b["evidence_added"], 0)
+        # auto/unclassified feedback never creates a lesson
+        self._fb(category="unclassified", reason="auto-only", session="s1", task_id="A1", source="auto")
+        self._fb(category="unclassified", reason="auto-only", session="s2", task_id="A2", source="auto")
+        self._fb(category="workflow", reason="auto-mislabeled", session="s2", task_id="A3", source="auto")
+        self._fb(category="workflow", reason="auto-mislabeled", session="s3", task_id="A4", source="agent")
+        r_auto = self.evolve_json("reflect", "--session", "s3", "--cwd", str(self.work), "--json")
+        self.assertEqual(r_auto["created"], [])
+        conn = self.db()
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM lessons WHERE key IN ('unclassified.auto-only','workflow.auto-mislabeled')"
+        ).fetchone()["n"], 0)
+        conn.close()
+        # another project with the same key gets its own project-scoped lesson
+        other = self.root / "project-b"
+        other.mkdir()
+        self._fb(category="implementation_style", reason="minimal-change", session="b1", task_id="TB1",
+                 summary="Prefer minimal changes in B", cwd=other)
+        self._fb(category="implementation_style", reason="minimal-change", session="b2", task_id="TB2",
+                 summary="Prefer minimal changes in B", cwd=other)
+        rB = self.evolve_json("reflect", "--session", "b2", "--cwd", str(other), "--json")
+        b_created = [c for c in rB["created"] if c["key"] == "implementation_style.minimal-change"]
+        self.assertEqual(len(b_created), 1)
+        self.assertEqual(b_created[0]["scope"], "project")
+        # global reflect across projects creates a global lesson with the same key (project + global coexist)
+        rG = self.evolve_json("reflect", "--json")
+        g_created = [c for c in rG["created"] if c["key"] == "implementation_style.minimal-change"]
+        self.assertEqual(len(g_created), 1)
+        self.assertEqual(g_created[0]["scope"], "global")
+        conn = self.db()
+        same_key = conn.execute(
+            "SELECT scope, project_id, status FROM lessons WHERE key='implementation_style.minimal-change'"
+            " ORDER BY id").fetchall()
+        self.assertEqual(len(same_key), 3)
+        self.assertEqual([r["scope"] for r in same_key].count("global"), 1)
+        self.assertEqual(len({r["project_id"] for r in same_key if r["scope"] == "project"}), 2)
+        conn.close()
+        # rejected lesson is not automatically re-proposed, unless new user feedback arrives after rejection
+        reject_id = self._candidate("verification.verify-tests", category="verification", reason="verify-tests",
+                                    summary="Run tests before claiming done", prefix="rej")
+        out_rej = self.evolve_json("learn", "reject", str(reject_id), "--reason", "not useful")
+        self.assertTrue(out_rej["ok"])
+        self.assertFalse(out_rej["had_memo_pref"])
+        self._fb(category="verification", reason="verify-tests", session="v3", task_id="V3",
+                 summary="Run tests before claiming done")
+        self._fb(category="verification", reason="verify-tests", session="v4", task_id="V4",
+                 summary="Run tests before claiming done")
+        r_skip = self.evolve_json("reflect", "--session", "v4", "--cwd", str(self.work), "--json")
+        self.assertGreaterEqual(r_skip["skipped_rejected"], 1)
+        self.assertEqual(r_skip["created"], [])
+        time.sleep(0.02)
+        self._fb(category="verification", reason="verify-tests", session="v5", task_id="V5",
+                 summary="Run tests before claiming done", source="user")
+        self._fb(category="verification", reason="verify-tests", session="v6", task_id="V6",
+                 summary="Run tests before claiming done", source="user")
+        r_new = self.evolve_json("reflect", "--session", "v6", "--cwd", str(self.work), "--json")
+        self.assertEqual(len(r_new["created"]), 1)
+        self.assertEqual(r_new["created"][0]["key"], "verification.verify-tests")
+        conn = self.db()
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM lessons WHERE key='verification.verify-tests' AND project_id IS NOT NULL"
+        ).fetchone()["n"], 2)
+        conn.close()
+
+    def test_confirm_dispute_context_reject_and_sync_failure(self) -> None:
+        lid = self._candidate("scope_selection.scoped-changes", category="scope_selection",
+                              reason="scoped-changes", summary="Prefer scoped changes", prefix="sel")
+        cands = self.evolve_json("learn", "candidates")
+        self.assertIn(lid, [c["id"] for c in cands])
+        conf = self.evolve_json("learn", "confirm", str(lid))
+        self.assertTrue(conf["ok"])
+        self.assertEqual(conf["lesson"]["status"], "confirmed")
+        self.assertEqual(conf["lesson"]["memo_key"], "evolve-scope_selection.scoped-changes")
+        self.assertEqual(conf["lesson"]["memo_sync_state"], "applied")
+        self.assertEqual(conf["lesson"]["user_confirmations"], 1)
+        self.assertIsNotNone(conf["lesson"]["last_validated_ts"])
+        self.assertEqual(conf["identity_version"], 2)
+        self.assertEqual(self._pref_body("evolve-scope_selection.scoped-changes"), "Prefer scoped changes")
+        conn = self.db()
+        ident = conn.execute("SELECT version FROM identities WHERE identity_id='reio-primary'").fetchone()
+        self.assertEqual(ident["version"], 2)
+        profile = json.loads(conn.execute(
+            "SELECT profile_json FROM identity_versions WHERE version=2").fetchone()[0])
+        self.assertIn("scope_selection.scoped-changes", [r["key"] for r in profile["rules"]])
+        conn.close()
+        # context shows confirmed lesson
+        ctx = self.evolve_json("_context", "--session", "ses_ctx_1", "--mode", "first", "--query", "scoped")
+        self.assertIn("Confirmed lessons: Prefer scoped changes", ctx["block"])
+        self.assertEqual(ctx["lessons"]["confirmed"][0]["id"], lid)
+        # contradicting evidence -> disputed, memo pref untouched
+        contra = self._fb(category="scope_selection", reason="scoped-changes", session="ses_ctx_contra",
+                          task_id="contra1", summary="Over-scoped change", lesson=lid, effect="contradicts")
+        self.assertTrue(contra["disputed"])
+        show = self.evolve_json("learn", "show", str(lid))
+        self.assertEqual(show["lesson"]["status"], "disputed")
+        self.assertEqual(show["lesson"]["contradicting_evidence"], 1)
+        self.assertEqual(show["lesson"]["supporting_evidence"], 2)
+        self.assertEqual(show["lesson"]["memo_sync_state"], "applied")
+        self.assertEqual(self._pref_body("evolve-scope_selection.scoped-changes"), "Prefer scoped changes")
+        self.assertEqual(len(self.evolve_json("events", "--type", "lesson.disputed")), 1)
+        ctx2 = self.evolve_json("_context", "--session", "ses_ctx_2", "--mode", "first", "--query", "scoped")
+        self.assertIn(f"Disputed lesson #{lid} — review (evolve learn show {lid})", ctx2["block"])
+        self.assertNotIn("Confirmed lessons: Prefer scoped changes", ctx2["block"])
+        # disputed confirm requires --statement
+        self.evolve("learn", "confirm", str(lid), expect=1)
+        conf2 = self.evolve_json("learn", "confirm", str(lid), "--statement", "Prefer scoped changes; avoid scope creep")
+        self.assertTrue(conf2["ok"])
+        self.assertEqual(conf2["lesson"]["status"], "confirmed")
+        self.assertEqual(conf2["lesson"]["statement"], "Prefer scoped changes; avoid scope creep")
+        self.assertEqual(conf2["lesson"]["user_confirmations"], 1)
+        self.assertEqual(self._pref_body("evolve-scope_selection.scoped-changes"),
+                         "Prefer scoped changes; avoid scope creep")
+        ctx3 = self.evolve_json("_context", "--session", "ses_ctx_3", "--mode", "first", "--query", "scoped")
+        self.assertIn("Confirmed lessons: Prefer scoped changes; avoid scope creep", ctx3["block"])
+        self.assertNotIn("Disputed lesson", ctx3["block"])
+        # reject a candidate: no pref_remove op
+        cand2 = self._candidate("tool_use.avoid-redundant-searches", category="tool_use",
+                                reason="avoid-redundant-searches", summary="Avoid redundant searches", prefix="rej2")
+        conn = self.db()
+        ops_before = conn.execute("SELECT COUNT(*) AS n FROM sync_operations").fetchone()["n"]
+        conn.close()
+        rej2 = self.evolve_json("learn", "reject", str(cand2), "--reason", "not useful")
+        self.assertTrue(rej2["ok"])
+        self.assertFalse(rej2["had_memo_pref"])
+        self.assertEqual(rej2["lesson"]["status"], "rejected")
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM sync_operations").fetchone()["n"], ops_before)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lesson_evidence WHERE lesson_id=?",
+                                      (cand2,)).fetchone()["n"], 2)
+        conn.close()
+        # reject a confirmed lesson -> pref_remove through outbox
+        key3 = "communication.ask-before-assume"
+        cand3 = self._candidate(key3, category="communication", reason="ask-before-assume",
+                                summary="Ask before assuming", prefix="confrej")
+        conf3 = self.evolve_json("learn", "confirm", str(cand3))
+        self.assertTrue(conf3["ok"])
+        self.assertEqual(self._pref_body("evolve-" + key3), "Ask before assuming")
+        rej3 = self.evolve_json("learn", "reject", str(cand3), "--reason", "context dependent")
+        self.assertTrue(rej3["ok"])
+        self.assertTrue(rej3["had_memo_pref"])
+        self.assertEqual(rej3["lesson"]["status"], "rejected")
+        self.assertEqual(rej3["lesson"]["memo_sync_state"], "applied")
+        self.assertIsNone(self._pref_body("evolve-" + key3))
+        # confirm with broken memo -> exit 1, local confirmation kept, later sync repairs
+        key4 = "verification.run-tests"
+        cand4 = self._candidate(key4, category="verification", reason="run-tests",
+                                summary="Run tests before done", prefix="syncfail")
+        missing = str(self.bin_dir / "no-such-memo")
+        cp = self.evolve("learn", "confirm", str(cand4), "--json", cwd=self.work,
+                         env_extra={"MEMO_BIN": missing}, expect=1)
+        failed = json.loads(cp.stdout)
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["sync"]["failed"], 1)
+        self.assertEqual(failed["lesson"]["status"], "confirmed")
+        self.assertEqual(failed["lesson"]["memo_sync_state"], "failed")
+        applied = self.evolve_json("sync", "--force", cwd=self.work)
+        self.assertEqual(applied["applied"], 1)
+        self.assertEqual(self._pref_body("evolve-" + key4), "Run tests before done")
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT memo_sync_state FROM lessons WHERE id=?", (cand4,)).fetchone()[0],
+                         "applied")
+        conn.close()
+        # forget --project removes project lessons' memo prefs through the outbox and deletes the project
+        self.assertEqual(self._pref_body("evolve-" + key4), "Run tests before done")
+        forgotten = self.evolve_json("forget", "--project", cwd=self.work)
+        self.assertGreaterEqual(forgotten["forgot"]["lessons"], 1)
+        self.assertIsNone(self._pref_body("evolve-" + key4))
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM projects").fetchone()["n"], 0)
+        conn.close()
+
+    def test_confirm_disputed_candidate_and_scope_change_flags(self) -> None:
+        # contradiction on an unconfirmed candidate -> disputed; confirm requires --statement and adds confirmation
+        lid = self._candidate("planning.dispute-candidate", category="planning",
+                              reason="dispute-candidate", summary="Plan before edits", prefix="dc")
+        out = self._fb(category="planning", reason="dispute-candidate", session="ses_dc_contra",
+                       task_id="dc3", signal="negative", summary="Plan was ignored", lesson=lid,
+                       effect="contradicts")
+        self.assertTrue(out["disputed"])
+        self.evolve("learn", "confirm", str(lid), expect=1)
+        conf = self.evolve_json("learn", "confirm", str(lid), "--statement", "Plan before editing files")
+        self.assertTrue(conf["ok"])
+        self.assertEqual(conf["lesson"]["status"], "confirmed")
+        self.assertEqual(conf["lesson"]["user_confirmations"], 1)
+        self.assertEqual(conf["lesson"]["statement"], "Plan before editing files")
+        self.assertEqual(self._pref_body("evolve-planning.dispute-candidate"), "Plan before editing files")
+        # scope flags: project -> global and global -> project, with memo pref scope following
+        conn = ev.connect()
+        with ev.write_txn(conn):
+            pid = int(ev.ensure_project(conn, str(self.work), time.time())["id"])
+            l_to_global = self._seed_lesson(conn, pid, "scope.to-global", "Move to global", "candidate")
+            l_to_project = self._seed_lesson(conn, None, "scope.to-project", "Move to project", "candidate",
+                                             scope="global")
+        conn.close()
+        g = self.evolve_json("learn", "confirm", str(l_to_global), "--global")
+        self.assertTrue(g["ok"])
+        self.assertEqual(g["lesson"]["scope"], "global")
+        self.assertIsNone(g["lesson"]["project_id"])
+        self.assertEqual(self._pref_body("evolve-scope.to-global"), "Move to global")
+        pr = self.evolve_json("learn", "confirm", str(l_to_project), "--project", cwd=self.work)
+        self.assertTrue(pr["ok"])
+        self.assertEqual(pr["lesson"]["scope"], "project")
+        self.assertEqual(pr["lesson"]["project_id"], pid)
+        self.assertEqual(self._pref_body("evolve-scope.to-project"), "Move to project")
+
+    def test_lesson_key_scope_and_evidence_unique_constraints(self) -> None:
+        conn = ev.connect()
+        with ev.write_txn(conn):
+            p1 = int(ev.ensure_project(conn, str(self.work), time.time())["id"])
+            other = self.root / "uniqueness-b"; other.mkdir()
+            p2 = int(ev.ensure_project(conn, str(other), time.time())["id"])
+            l_global = self._seed_lesson(conn, None, "x.same-key", "Global", "candidate", scope="global")
+            l_p1 = self._seed_lesson(conn, p1, "x.same-key", "P1", "candidate")
+            l_p2 = self._seed_lesson(conn, p2, "x.same-key", "P2", "candidate")
+            self.assertEqual(len({l_global, l_p1, l_p2}), 3)
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO lessons(key,scope,project_id,statement,status,first_seen_ts,last_seen_ts,"
+                    "created_ts,updated_ts) VALUES('x.same-key','project',?, 'Dup','candidate',1,1,1,1)",
+                    (p1,),
+                )
+            # rejected lesson frees the key/scope slot for a new candidate
+            conn.execute("UPDATE lessons SET status='rejected', rejected_ts=1 WHERE id=?", (l_p1,))
+            l_p1_new = self._seed_lesson(conn, p1, "x.same-key", "P1 new", "candidate")
+            self.assertNotEqual(l_p1_new, l_p1)
+            # lesson_evidence uniqueness with NULL-able feedback_id/event_id
+            fid = 12345
+            conn.execute(
+                "INSERT INTO feedback(id,ts,session_id,project_id,source,category,signal,reason,created_ts)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (fid, 1.0, "ses_u", p1, "agent", "other", "negative", "r", 1.0),
+            )
+            eid1 = ev.insert_event(conn, "rewind.undo", {"action": "undo"}, session_id="ses_u", project_id=p1, ts=1.0)
+            eid2 = ev.insert_event(conn, "rewind.undo", {"action": "restore"}, session_id="ses_u", project_id=p1, ts=2.0)
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,feedback_id,event_id,effect,task_id,session_id,"
+                "project_id,added_ts) VALUES(?,?,?,?,?,?,?,?,?)",
+                (l_p1_new, "feedback", fid, None, "supports", "t1", "ses_u", p1, 1.0),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO lesson_evidence(lesson_id,kind,feedback_id,event_id,effect,added_ts)"
+                    " VALUES(?, 'feedback', ?, NULL, 'supports', 1.0)", (l_p1_new, fid)
+                )
+            # same feedback with a different effect is allowed (unique includes effect)
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,feedback_id,event_id,effect,added_ts)"
+                " VALUES(?, 'feedback', ?, NULL, 'contradicts', 1.0)", (l_p1_new, fid)
+            )
+            # event evidence: feedback_id NULL; duplicate (event, effect) rejected, second event allowed
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,event_id,effect,task_id,session_id,project_id,added_ts)"
+                " VALUES(?, 'event', ?, 'supports', 't2', 'ses_u', ?, 2.0)", (l_p1_new, eid1, p1)
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO lesson_evidence(lesson_id,kind,event_id,effect,added_ts)"
+                    " VALUES(?, 'event', ?, 'supports', 2.0)", (l_p1_new, eid1)
+                )
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,event_id,effect,added_ts)"
+                " VALUES(?, 'event', ?, 'supports', 3.0)", (l_p1_new, eid2)
+            )
+            # user_confirmation has nullable feedback/event ids but at most one per lesson
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,effect,added_ts)"
+                " VALUES(?, 'user_confirmation', 'supports', 4.0)", (l_p1_new,)
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO lesson_evidence(lesson_id,kind,effect,added_ts)"
+                    " VALUES(?, 'user_confirmation', 'supports', 5.0)", (l_p1_new,)
+                )
+            ev._recount_lesson(conn, l_p1_new, 5.0)
+            row = conn.execute("SELECT * FROM lessons WHERE id=?", (l_p1_new,)).fetchone()
+            self.assertEqual((row["supporting_evidence"], row["contradicting_evidence"],
+                              row["distinct_tasks"], row["distinct_sessions"],
+                              row["distinct_projects"], row["user_confirmations"]), (3, 1, 3, 1, 1, 1))
+        conn.close()
+
+    def test_learning_off_and_report_friction_components(self) -> None:
+        self._session("rep1"); self._session("rep2")
+        self._fb(category="scope_selection", reason="minimal-change", session="rep1", task_id="R1",
+                 summary="Keep changes small")
+        self._fb(category="friction", reason="repeated_requirement", session="rep1", task_id="R1",
+                 summary="Agent asked the same requirement again")
+        self._fb(category="friction", reason="decision_reexplain", session="rep2", task_id="R2",
+                 summary="User had to re-explain a decision")
+        self.evolve("_ingest", input_text=json.dumps({
+            "stream": "evidence", "type": "rewind.undo", "ts": time.time(), "session_id": "rep1",
+            "source_event_id": "rep-rewind-1", "payload": {"action": "undo"}}) + "\n")
+        rep = self.evolve_json("report", "--since", "7d", "--cwd", str(self.work))
+        self.assertEqual(rep["counts"]["sessions"], 2)
+        self.assertGreaterEqual(rep["counts"]["feedback"], 3)
+        self.assertEqual(rep["counts"]["rewind_undo"], 1)
+        self.assertEqual(rep["friction"]["sessions"], 2)
+        self.assertEqual(rep["friction"]["average_score"], 20.0)
+        self.assertEqual(rep["friction"]["median_score"], 20.0)
+        comps = rep["friction"]["components"]
+        self.assertEqual(comps["corrections"]["weight"], 10)
+        self.assertEqual(comps["corrections"]["total_count"], 1)
+        self.assertEqual(comps["corrections"]["rewind_undo_count"], 1)
+        self.assertEqual(comps["corrections"]["average_score"], 9.0)
+        self.assertEqual(comps["repeated_requirements"]["total_count"], 1)
+        self.assertEqual(comps["repeated_requirements"]["average_score"], 6.0)
+        self.assertEqual(comps["decision_reexplains"]["total_count"], 1)
+        self.assertEqual(comps["decision_reexplains"]["average_score"], 5.0)
+        by_session = {s["session_id"]: s for s in rep["friction"]["by_session"]}
+        self.assertEqual(by_session["rep1"]["score"], 30)
+        self.assertEqual(by_session["rep2"]["score"], 10)
+        self.assertEqual(by_session["rep1"]["components"]["corrections"]["score"], 18)
+        # since window filtering: old feedback excluded from default, included with all
+        conn = ev.connect()
+        with ev.write_txn(conn):
+            proj = ev.find_project(conn, str(self.work))
+            conn.execute(
+                "INSERT INTO feedback(ts,session_id,project_id,source,category,signal,reason,summary,created_ts)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (time.time() - 10 * 86400, "ses_old", int(proj["id"]), "agent", "other",
+                 "negative", "old-issue", "old feedback", time.time() - 10 * 86400),
+            )
+        conn.close()
+        rep_all = self.evolve_json("report", "--since", "all", "--cwd", str(self.work))
+        self.assertEqual(rep_all["counts"]["feedback"], rep["counts"]["feedback"] + 1)
+        human = self.evolve("report", "--since", "7d", "--cwd", str(self.work))
+        self.assertIn("Collaboration Friction Score", human.stdout)
+        # an existing confirmed rule survives learning off while reflection stops creating new candidates
+        keep_id = self._candidate("communication.keep-confirmed", category="communication",
+                                  reason="keep-confirmed", summary="Keep answers concise", prefix="keep")
+        self.assertTrue(self.evolve_json("learn", "confirm", str(keep_id))["ok"])
+        self.assertEqual(self._pref_body("evolve-communication.keep-confirmed"), "Keep answers concise")
+        self.evolve_json("learning", "off")
+        self._fb(category="planning", reason="plan-first", session="rep1", task_id="P1")
+        self._fb(category="planning", reason="plan-first", session="rep2", task_id="P2")
+        off = self.evolve_json("reflect", "--session", "rep2", "--cwd", str(self.work), "--json")
+        self.assertEqual(off["skipped"], "learning_disabled")
+        self.assertEqual(off["created"], [])
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lessons WHERE key='planning.plan-first'").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT status FROM lessons WHERE id=?", (keep_id,)).fetchone()["status"],
+                         "confirmed")
+        conn.close()
+        self.assertEqual(self._pref_body("evolve-communication.keep-confirmed"), "Keep answers concise")
+        self.evolve_json("learning", "on")
+        on = self.evolve_json("reflect", "--session", "rep2", "--cwd", str(self.work), "--json")
+        self.assertEqual(len([c for c in on["created"] if c["key"] == "planning.plan-first"]), 1)
+
+    def test_context_lessons_order_disputed_candidates_and_search(self) -> None:
+        self.evolve_json("workstream", "create", "Lesson ctx", "--key", "lesson-ctx",
+                         "--objective", "Context lessons", "--session", "ses_lctx")
+        conn = ev.connect()
+        with ev.write_txn(conn):
+            pid = int(ev.find_project(conn, str(self.work))["id"])
+            global_id = self._seed_lesson(conn, None, "scope_selection.same-rule", "Global rule text",
+                                          "confirmed", scope="global")
+            project_id = self._seed_lesson(conn, pid, "scope_selection.same-rule", "Project rule text",
+                                           "confirmed")
+            disputed_id = self._seed_lesson(conn, pid, "verification.strict-check",
+                                            "Always run every check", "disputed")
+            self._seed_lesson(conn, pid, "planning.plan-first", "Plan first", "candidate")
+        conn.close()
+        ctx = self.evolve_json("_context", "--session", "ses_lctx", "--mode", "first", "--query", "lesson-ctx")
+        block = ctx["block"]
+        self.assertIn("Confirmed lessons: ", block)
+        self.assertLess(block.index("Project rule text"), block.index("Global rule text"))
+        self.assertIn(f"Disputed lesson #{disputed_id} — review (evolve learn show {disputed_id})", block)
+        self.assertIn("Pending lesson candidates: 1 (run: evolve learn candidates)", block)
+        self.assertEqual([l["id"] for l in ctx["lessons"]["confirmed"]], [project_id, global_id])
+        self.assertEqual(ctx["lessons"]["disputed"][0]["id"], disputed_id)
+        self.assertEqual(ctx["lessons"]["candidate_count"], 1)
+        # context query searches lessons too
+        found = self.evolve_json("context", "--query", "strict check", "--cwd", str(self.work))
+        self.assertIn("lesson", [r["type"] for r in found["results"]])
+        # learning off hides pending candidate line but keeps existing confirmed/disputed rules
+        self.evolve_json("learning", "off")
+        ctx_off = self.evolve_json("_context", "--session", "ses_lctx_off", "--mode", "first",
+                                   "--query", "lesson-ctx")
+        self.assertNotIn("Pending lesson candidates:", ctx_off["block"])
+        self.assertIn("Confirmed lessons:", ctx_off["block"])
+        self.assertIn("Disputed lesson", ctx_off["block"])
+        self.evolve_json("learning", "on")
 
 
 if __name__ == "__main__":
