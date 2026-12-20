@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="et">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evolve — read-only timeline</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b24; --panel-2: #1c2330; --border: #2a3444;
+    --text: #dfe7f1; --muted: #8a97ab; --accent: #7fd0ff; --ok: #6fe3a2; --warn: #ffd166; --bad: #ff7a85;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); }
+  header { display: flex; gap: 16px; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: .02em; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .badge.ro { color: var(--ok); border-color: #28543c; }
+  .spacer { flex: 1; }
+  button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font: inherit; }
+  button:hover { border-color: var(--accent); }
+  main { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 16px; padding: 16px 20px; max-width: 1500px; margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
+  h3 { font-size: 14px; margin: 12px 0 6px; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .card .num { font-size: 22px; font-weight: 600; }
+  .card .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .list { display: flex; flex-direction: column; gap: 8px; }
+  .item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; }
+  .item.selectable { cursor: pointer; }
+  .item.selectable:hover, .item.selected { border-color: var(--accent); }
+  .meta { color: var(--muted); font-size: 12px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+  .chip { font-size: 11px; border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; color: var(--muted); }
+  .chip.ok { color: var(--ok); border-color: #28543c; }
+  .chip.warn { color: var(--warn); border-color: #66501f; }
+  .chip.bad { color: var(--bad); border-color: #6b2b33; }
+  pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 var(--mono); color: #b8c7da; background: #0f141c; border: 1px solid var(--border); border-radius: 6px; padding: 8px; max-height: 260px; overflow: auto; }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .hidden { display: none; }
+  .error { color: var(--bad); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  a { color: var(--accent); }
+  footer { color: var(--muted); font-size: 12px; padding: 0 20px 24px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Evolve</h1>
+  <span class="badge ro">read-only</span>
+  <span class="badge" id="project-badge">project…</span>
+  <span class="badge" id="identity-badge">identity…</span>
+  <span class="spacer"></span>
+  <span class="muted mono" id="updated-at"></span>
+  <button id="refresh-btn" type="button">Värskenda</button>
+</header>
+
+<main>
+  <div>
+    <section class="panel">
+      <h2>Sessioonid</h2>
+      <div class="list" id="sessions-list"></div>
+    </section>
+    <section class="panel">
+      <h2>Jagatud arusaam</h2>
+      <div id="understanding-box"></div>
+    </section>
+  </div>
+  <div>
+    <section class="panel">
+      <h2>Ülevaade</h2>
+      <div id="overview-box"></div>
+    </section>
+    <section class="panel">
+      <h2>Snapshotid <span class="muted" id="snapshot-filter-label"></span></h2>
+      <div class="list" id="snapshots-list"></div>
+    </section>
+    <section class="panel">
+      <h2>Otsused</h2>
+      <div class="list" id="decisions-list"></div>
+    </section>
+    <section class="panel">
+      <h2>Profiil — mida Evolve sinu kohta teab</h2>
+      <div id="profile-box"></div>
+    </section>
+    <section class="panel">
+      <h2>Tõendid (events)</h2>
+      <div class="list" id="events-list"></div>
+    </section>
+    <section class="panel">
+      <h2>Memo sync</h2>
+      <div id="sync-box"></div>
+    </section>
+  </div>
+</main>
+<footer>Evolve web on ainult lokaalne ja kirjutuskaitstud. Muudatused tehakse CLI või agendi tööriistaga.</footer>
+
+<script>
+"use strict";
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k === "class") node.className = v;
+      else if (k === "text") node.textContent = v;
+      else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+      else if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined) continue;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+  const fmtTime = (ts) => {
+    if (!ts) return "—";
+    const d = new Date(ts * 1000);
+    return d.toLocaleString("fi-FI", { hour12: false });
+  };
+  const chip = (text, cls) => el("span", { class: "chip" + (cls ? " " + cls : ""), text });
+  const kv = (pairs) => {
+    const dl = el("dl", { class: "kv" });
+    for (const [k, v] of pairs) {
+      if (v === null || v === undefined || v === "") continue;
+      dl.appendChild(el("dt", { text: k }));
+      dl.appendChild(el("dd", {}, typeof v === "string" ? v : JSON.stringify(v)));
+    }
+    return dl;
+  };
+  async function api(path) {
+    const res = await fetch(path, { headers: { Accept: "application/json" } });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+  function showError(box, err) {
+    box.replaceChildren(el("div", { class: "error", text: "Viga: " + (err && err.message ? err.message : String(err)) }));
+  }
+  function empty(box, text) {
+    box.replaceChildren(el("div", { class: "muted", text }));
+  }
+
+  let selectedSession = null;
+
+  function renderOverview(d) {
+    const ident = d.identity || {};
+    $("project-badge").textContent = (d.project && d.project.name ? d.project.name : "project");
+    $("identity-badge").textContent = (ident.name || "Evolve") + " v" + (ident.version ?? "?");
+    const counts = d.counts || {};
+    const cards = el("div", { class: "cards" },
+      card(counts.sessions ?? 0, "sessioonid"),
+      card(counts.session_snapshots ?? 0, "snapshotid"),
+      card(counts.decisions ?? 0, "otsused"),
+      card(counts.events ?? 0, "tõendid"),
+      card(counts.lessons ?? 0, "õppetunnid"),
+      card(counts.sync_operations ?? 0, "sync-opid")
+    );
+    const sync = d.sync || {};
+    const box = $("overview-box");
+    box.replaceChildren(
+      kv([
+        ["Projekt", (d.project && d.project.root) || "—"],
+        ["Identiteet", (ident.name || "—") + " (" + (ident.identity_id || "—") + "), v" + (ident.version ?? "—") + ", omanik " + (ident.owner || "—")],
+        ["Profiiliversioone", String((d.identity_versions || []).length)],
+        ["Õppimine", d.learning_enabled ? "sees" : "väljas"],
+        ["Projektijälgimine", d.project_disabled ? "välja lülitatud" : "sees"],
+        ["Sync", "pending " + (sync.pending ?? 0) + " · failed " + (sync.failed ?? 0) + " · applied " + (sync.applied ?? 0) + " · reconciled " + (sync.reconciled ?? 0)],
+        ["Arendustööharud", (d.workstreams || []).map(w => w.key + " [" + w.status + "]").join(", ") || "—"],
+      ]),
+      cards
+    );
+  }
+  function card(num, label) {
+    return el("div", { class: "card" }, el("div", { class: "num", text: String(num) }), el("div", { class: "lbl", text: label }));
+  }
+
+  async function loadSnapshots(sessionId) {
+    selectedSession = sessionId || null;
+    const label = $("snapshot-filter-label");
+    label.textContent = sessionId ? "— sessioon " + sessionId : "— kõik";
+    const box = $("snapshots-list");
+    try {
+      const data = await api("/api/snapshots?limit=100" + (sessionId ? "&session=" + encodeURIComponent(sessionId) : ""));
+      if (!data.snapshots.length) { empty(box, "Snapshot'e ei ole."); return; }
+      box.replaceChildren(...data.snapshots.map(s => snapshotNode(s)));
+    } catch (err) { showError(box, err); }
+  }
+  function snapshotNode(s) {
+    const state = s.state || {};
+    const parts = [];
+    if (state.completed && state.completed.length) parts.push("completed: " + state.completed.join("; "));
+    if (state.pending && state.pending.length) parts.push("pending: " + state.pending.join("; "));
+    if (state.blocked && state.blocked.length) parts.push("blocked: " + state.blocked.join("; "));
+    return el("div", { class: "item" },
+      el("div", { class: "row" },
+        el("strong", { text: "#" + s.id }),
+        chip("has_plan=" + (s.has_plan ? "1" : "0"), s.has_plan ? "ok" : ""),
+        chip(s.trigger || "?"),
+        el("span", { class: "meta", text: fmtTime(s.ts) + " · " + (s.session_id || "") + " · ws " + (s.workstream_id ?? "—") })
+      ),
+      el("div", { text: s.objective || "(objektiiv puudub)" }),
+      s.next_action ? el("div", { class: "meta", text: "Next: " + s.next_action }) : null,
+      parts.length ? el("div", { class: "meta", text: parts.join(" · ") }) : null,
+      s.git_commit ? el("div", { class: "meta mono", text: "git " + String(s.git_commit).slice(0, 8) + (s.working_tree_clean ? " clean" : " dirty") + " · fp " + (s.dirty_fingerprint_status || "—") }) : null,
+      s.note ? el("div", { class: "meta", text: "Note: " + s.note }) : null
+    );
+  }
+
+  async function loadSessions() {
+    const box = $("sessions-list");
+    try {
+      const data = await api("/api/sessions?limit=80");
+      if (!data.sessions.length) { empty(box, "Sessioone ei ole."); return; }
+      box.replaceChildren(...data.sessions.map(s => {
+        const node = el("div", {
+          class: "item selectable" + (selectedSession === s.id ? " selected" : ""),
+          onclick: () => { loadSnapshots(s.id); loadSessions(); },
+        },
+          el("div", { class: "row" }, el("strong", { text: s.project_name + " · " + String(s.id).slice(-6) }), chip(s.status || "?"), s.workstream_key ? chip("ws " + s.workstream_key, "ok") : chip("ws —")),
+          el("div", { class: "meta", text: fmtTime(s.updated_ts) + " · snapshots " + s.snapshot_count + " · kontekst " + (s.context_chars_total || 0) + " märki" }),
+          s.objective ? el("div", { text: s.objective.slice(0, 160) }) : null
+        );
+        return node;
+      }));
+    } catch (err) { showError(box, err); }
+  }
+
+  async function loadDecisions() {
+    const box = $("decisions-list");
+    try {
+      const data = await api("/api/decisions?all=1&limit=100");
+      if (!data.decisions.length) { empty(box, "Otsuseid ei ole."); return; }
+      box.replaceChildren(...data.decisions.map(d => el("div", { class: "item" },
+        el("div", { class: "row" },
+          el("strong", { text: "#" + d.id }),
+          chip(d.status, d.status === "active" ? "ok" : d.status === "rejected" ? "bad" : "warn"),
+          el("span", { class: "meta", text: d.project_name + " · " + fmtTime(d.updated_ts) +(d.workstream_key ? " · ws " + d.workstream_key : "") })
+        ),
+        el("div", { text: d.decision }),
+        d.reasoning && d.reasoning.length ? el("div", { class: "meta", text: "Põhjused: " + d.reasoning.join("; ") }) : null,
+        d.alternatives && d.alternatives.length ? el("div", { class: "meta", text: "Alternatiivid: " + d.alternatives.join("; ") }) : null,
+        d.supersedes ? el("div", { class: "meta", text: "Asendab #" + d.supersedes }) : null
+      )));
+    } catch (err) { showError(box, err); }
+  }
+
+  async function loadProfile() {
+    const box = $("profile-box");
+    try {
+      const d = await api("/api/profile");
+      const children = [];
+      const ident = d.identity || {};
+      children.push(el("h3", { text: "Identiteet" }));
+      children.push(kv([
+        ["Nimi", ident.name + " (" + ident.identity_id + "), v" + ident.version],
+        ["Omanik", ident.owner],
+        ["Omadused", Object.entries(ident.properties || {}).map(([k, v]) => k + "=" + String(v)).join(", ")],
+        ["Versioone", String((d.identity_versions || []).length)],
+      ]));
+      const prefs = d.preferences || {};
+      children.push(el("h3", { text: "Memo eelistused" }));
+      if (prefs.error) children.push(el("div", { class: "error", text: "Memo pole saadaval: " + prefs.error }));
+      else if (!(prefs.preferences || []).length) children.push(el("div", { class: "muted", text: "Eelistusi ei ole." }));
+      else children.push(el("div", { class: "list" }, ...prefs.preferences.map(p => el("div", { class: "item" },
+        el("div", { class: "row" }, el("strong", { class: "mono", text: p.key || "?" }), chip(p.scope || "?")),
+        el("div", { text: p.body || "" })
+      ))));
+      const lessons = d.lessons || {};
+      children.push(el("h3", { text: "Õppetunnid" }));
+      children.push(el("div", { class: "meta", text: "confirmed " + (lessons.confirmed || []).length + " · disputed " + (lessons.disputed || []).length + " · candidate " + (lessons.candidate_count || 0) }));
+      for (const l of [...(lessons.confirmed || []), ...(lessons.disputed || [])]) {
+        children.push(el("div", { class: "item" },
+          el("div", { class: "row" }, el("strong", { text: "#" + l.id + " " + l.key }), chip(l.status, l.status === "confirmed" ? "ok" : "warn")),
+          el("div", { text: l.statement }),
+          el("div", { class: "meta", text: "memo " + (l.memo_sync_state || "—") + " · toetav " + l.supporting_evidence + " · vastuoluline " + l.contradicting_evidence + " · ulesandeid " + l.distinct_tasks })
+        ));
+      }
+      const sync = d.sync || {};
+      children.push(el("div", { class: "meta", text: "Sync: pending " + (sync.pending || 0) + " · failed " + (sync.failed || 0) + " · applied " + (sync.applied || 0) + " · reconciled " + (sync.reconciled || 0) }));
+      box.replaceChildren(...children);
+    } catch (err) { showError(box, err); }
+  }
+
+  async function loadUnderstanding() {
+    const box = $("understanding-box");
+    try {
+      const d = await api("/api/understanding");
+      const u = d.understanding;
+      if (!u) { empty(box, "Shared Understandingut ei ole veel seatud."); return; }
+      const lines = [];
+      if (u.vision) lines.push(el("div", {}, el("strong", { text: "Visioon: " }), u.vision));
+      lines.push(kv([
+        ["Põhimõtted", (u.principles || []).map(x => x.text || x).join("; ")],
+        ["Prioriteedid", (u.priorities || []).map(x => x.text || x).join("; ")],
+        ["Fookus", u.current_focus || ""],
+        ["Lahtised küsimused", (u.open_questions || []).map(x => x.text || x).join("; ")],
+        ["Versioon", "v" + u.version + " · " + fmtTime(u.updated_ts)],
+      ]));
+      if ((d.history || []).length) {
+        lines.push(el("h3", { text: "Ajalugu" }));
+        lines.push(el("div", { class: "list" }, ...d.history.slice().reverse().map(h =>
+          el("div", { class: "item" }, el("div", { class: "row" }, el("strong", { text: "v" + h.version }), el("span", { class: "meta", text: fmtTime(h.ts) + " · " + h.reason })))
+        )));
+      }
+      box.replaceChildren(...lines);
+    } catch (err) { showError(box, err); }
+  }
+
+  async function loadEvents() {
+    const box = $("events-list");
+    try {
+      const data = await api("/api/events?limit=100");
+      if (!data.events.length) { empty(box, "Tõendeid ei ole."); return; }
+      box.replaceChildren(...data.events.map(e => el("div", { class: "item" },
+        el("div", { class: "row" }, el("strong", { text: e.type }), el("span", { class: "meta", text: fmtTime(e.ts) + " · " + (e.session_id || "—") })),
+        el("pre", { text: JSON.stringify(e.payload || {}, null, 2) })
+      )));
+    } catch (err) { showError(box, err); }
+  }
+
+  async function loadSync() {
+    const box = $("sync-box");
+    try {
+      const data = await api("/api/sync");
+      const s = data.summary || {};
+      const top = el("div", { class: "row" },
+        chip("pending " + (s.pending || 0), "warn"),
+        chip("failed " + (s.failed || 0), s.failed ? "bad" : ""),
+        chip("applied " + (s.applied || 0), "ok"),
+        chip("reconciled " + (s.reconciled || 0), "ok")
+      );
+      if (!data.operations.length) { box.replaceChildren(top, el("div", { class: "muted", text: "Sync-opid puuduvad." })); return; }
+      box.replaceChildren(top, el("div", { class: "list", style: "margin-top:10px" }, ...data.operations.map(op => el("div", { class: "item" },
+        el("div", { class: "row" },
+          el("strong", { class: "mono", text: op.op_key }),
+          chip(op.action),
+          chip(op.status, op.status === "applied" || op.status === "reconciled" ? "ok" : op.status === "failed" ? "bad" : "warn"),
+          el("span", { class: "meta", text: "katsed " + op.attempts + (op.last_error ? " · viga: " + op.last_error : "") })
+        )
+      )))));
+    } catch (err) { showError(box, err); }
+  }
+
+  async function refreshAll() {
+    $("updated-at").textContent = new Date().toLocaleTimeString("fi-FI", { hour12: false });
+    try {
+      const overview = await api("/api/overview");
+      renderOverview(overview);
+    } catch (err) { showError($("overview-box"), err); }
+    await Promise.allSettled([
+      loadSessions(),
+      loadSnapshots(selectedSession),
+      loadDecisions(),
+      loadProfile(),
+      loadUnderstanding(),
+      loadEvents(),
+      loadSync(),
+    ]);
+  }
+
+  $("refresh-btn").addEventListener("click", refreshAll);
+  refreshAll();
+})();
+</script>
+</body>
+</html>

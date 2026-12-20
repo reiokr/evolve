@@ -457,6 +457,40 @@ describe("tool hooks, snapshots and events", () => {
   });
 });
 
+describe("project disable gate", () => {
+  test("disable --project stops context injection and snapshots; enable restores them", async () => {
+    seedWorkstreamSnapshot("ses_gate_seed", "phase2-gate", "Phase 2 gate workstream", "Gate objective");
+    const before = userMsg("m_gate_before", "continue phase2-gate");
+    await runContext({ sessionID: "ses_gate_before", messages: [before] });
+    expect(before.content.length).toBe(2);
+    expect((before.content[0] as any).text).toContain("Workstream: phase2-gate");
+
+    try {
+      cliJson("disable", "--project");
+      expect(cliJson("status").project_disabled).toBe(true);
+
+      // Disabled project: context hook must fail open without touching the message or creating a session.
+      const blocked = userMsg("m_gate_blocked", "continue phase2-gate");
+      await runContext({ sessionID: "ses_gate_blocked", messages: [blocked] });
+      expect(blocked.content.length).toBe(1);
+      expect(queryAll("SELECT id FROM sessions WHERE id='ses_gate_blocked'").length).toBe(0);
+
+      // Event-driven snapshot for a disabled project is skipped (no snapshot row).
+      mock.pushEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_gate_snap" } });
+      await sleep(200);
+      expect(queryAll("SELECT id FROM session_snapshots WHERE session_id='ses_gate_snap'").length).toBe(0);
+    } finally {
+      cli("enable", "--project");
+    }
+
+    expect(cliJson("status").project_disabled).toBe(false);
+    const after = userMsg("m_gate_after", "continue phase2-gate");
+    await runContext({ sessionID: "ses_gate_after", messages: [after] });
+    expect(after.content.length).toBe(2);
+    expect((after.content[0] as any).text).toContain("Workstream: phase2-gate");
+  });
+});
+
 describe("evolve tool", () => {
   const ctx = { sessionID: "ses_tool" };
 
