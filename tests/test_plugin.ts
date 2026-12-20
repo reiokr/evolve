@@ -1,0 +1,606 @@
+// Plugin tests for plugin/evolve.ts, run with: bun test tests/test_plugin.ts
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const ROOT = resolve(import.meta.dir, "..");
+const CLI = join(ROOT, "evolve.py");
+const TMP = mkdtempSync(join(tmpdir(), "evolve-plugin-"));
+const WORK = join(TMP, "work");
+const STORE = join(TMP, "store");
+mkdirSync(WORK, { recursive: true });
+mkdirSync(STORE, { recursive: true });
+// WORK must be a git repo for the high-trust git checks.
+execFileSync("git", ["init", "-q"], { cwd: WORK });
+execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: WORK });
+execFileSync("git", ["config", "user.name", "Evolve Test"], { cwd: WORK });
+writeFileSync(join(WORK, "a.txt"), "hello\n");
+execFileSync("git", ["add", "a.txt"], { cwd: WORK });
+execFileSync("git", ["commit", "-qm", "init"], { cwd: WORK });
+
+process.env.EVOLVE_HOME = join(STORE, "evolve");
+process.env.MEMO_HOME = join(STORE, "memo");
+process.env.REWIND_HOME = join(STORE, "rewind");
+process.env.EVOLVE_BIN = CLI;
+process.env.EVOLVE_SNAPSHOT_DEBOUNCE_MS = "15";
+process.env.EVOLVE_SNAPSHOT_MIN_INTERVAL_MS = "0";
+process.env.EVOLVE_SNAPSHOT_INTERVAL_MS = "0";
+process.env.EVOLVE_INGEST_DEBOUNCE_MS = "0";
+delete process.env.EVOLVE_DISABLED;
+
+const { default: plugin } = await import("../plugin/evolve.ts");
+
+const DB_PATH = join(process.env.EVOLVE_HOME!, "evolve.db");
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function cliJson(...args: string[]): any {
+  const out = execFileSync(CLI, [...args, "--json"], {
+    cwd: WORK,
+    env: process.env,
+    encoding: "utf8",
+  });
+  return JSON.parse(out);
+}
+
+function cli(...args: string[]): string {
+  return execFileSync(CLI, args, { cwd: WORK, env: process.env, encoding: "utf8" });
+}
+
+function queryAll<T = any>(sql: string, params: any[] = []): T[] {
+  const db = new Database(DB_PATH);
+  try {
+    return db.query(sql).all(...params) as T[];
+  } finally {
+    db.close();
+  }
+}
+
+async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 3000, stepMs = 20): Promise<T> {
+  const start = Date.now();
+  let lastErr: any;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const v = fn();
+      if (v) return v as T;
+    } catch (e) {
+      lastErr = e;
+    }
+    await sleep(stepMs);
+  }
+  throw new Error(`waitFor timeout${lastErr ? `: ${lastErr}` : ""}`);
+}
+
+interface Mock {
+  ctx: any;
+  tools: any[];
+  hooks: Record<string, Array<(event: any) => any>>;
+  commands: any[];
+  prompts: any[];
+  sessionContexts: Map<string, any[]>;
+  pushEvent: (event: any) => void;
+  close: () => void;
+  eventTypes: string[];
+}
+
+function makeMock(directory: string = WORK): Mock {
+  const tools: any[] = [];
+  const hooks: Record<string, Array<(event: any) => any>> = {};
+  const commands: any[] = [];
+  const prompts: any[] = [];
+  const sessionContexts = new Map<string, any[]>();
+  const eventQueue: any[] = [];
+  const waiters: Array<() => void> = [];
+  let closed = false;
+  const ctx = {
+    location: { directory },
+    tool: {
+      transform: async (cb: any) => {
+        cb({ add: (tool: any) => tools.push(tool) });
+        return { dispose() {} };
+      },
+      hook: async (name: string, cb: any) => {
+        (hooks[name] ??= []).push(cb);
+        return { dispose() {} };
+      },
+    },
+    session: {
+      get: async ({ sessionID }: any) => {
+        if (sessionID === "ses_bad") throw new Error("session lookup failed");
+        return {
+          id: sessionID,
+          title: `Title ${sessionID}`,
+          location: { directory },
+          model: { providerID: "test", id: "model" },
+        };
+      },
+      context: async ({ sessionID }: any) => sessionContexts.get(sessionID) ?? [],
+      hook: async (name: string, cb: any) => {
+        (hooks[name] ??= []).push(cb);
+        return { dispose() {} };
+      },
+      prompt: async (p: any) => {
+        prompts.push(p);
+      },
+    },
+    command: {
+      transform: async (cb: any) => {
+        cb({ add: (c: any) => commands.push(c) });
+        return { dispose() {} };
+      },
+    },
+    event: {
+      subscribe: ({ signal }: any) => ({
+        async *[Symbol.asyncIterator]() {
+          while (!signal?.aborted && !closed) {
+            if (eventQueue.length) {
+              yield eventQueue.shift();
+            } else {
+              await new Promise<void>((r) => waiters.push(r));
+            }
+          }
+        },
+      }),
+    },
+  };
+  const pushEvent = (event: any) => {
+    eventQueue.push(event);
+    waiters.splice(0).forEach((r) => r());
+  };
+  const close = () => {
+    closed = true;
+    waiters.splice(0).forEach((r) => r());
+  };
+  return { ctx, tools, hooks, commands, prompts, sessionContexts, pushEvent, close, eventTypes: [] };
+}
+
+const mock = makeMock();
+let evolveTool: any;
+
+beforeAll(async () => {
+  await plugin.setup(mock.ctx);
+  evolveTool = mock.tools.find((t) => t.name === "evolve");
+});
+
+afterAll(() => {
+  mock.close();
+  rmSync(TMP, { recursive: true, force: true });
+});
+
+function userMsg(id: string, text: string, extra: any[] = []) {
+  return { role: "user", id, content: [...extra, { type: "text", text }] };
+}
+
+async function runContext(event: any) {
+  await mock.hooks.context[0](event);
+  return event;
+}
+
+function seedWorkstreamSnapshot(sessionID: string, key: string, objective: string, firstUser: string, extra: string[] = []) {
+  const args = ["workstream", "create", key, "--key", key, "--objective", objective, "--session", sessionID, ...extra];
+  cliJson(...args);
+  cliJson("snapshot", "--session", sessionID, "--note", firstUser);
+}
+
+describe("registration", () => {
+  test("registers tool, hooks, command and keeps high-risk actions out of the tool", () => {
+    expect(plugin.id).toBe("evolve");
+    expect(evolveTool).toBeTruthy();
+    const schema = evolveTool.input;
+    expect(schema.required).toEqual(["action"]);
+    for (const action of [
+      "get_identity", "get_context", "get_project_state", "get_session_resume", "get_decisions",
+      "start_workstream", "attach_workstream", "update_workstream", "record_decision", "update_session_state",
+    ]) {
+      expect(schema.properties.action.enum).toContain(action);
+    }
+    for (const forbidden of ["confirm", "reject", "rollback", "forget", "disable", "experiment", "promote"]) {
+      expect(schema.properties.action.enum).not.toContain(forbidden);
+    }
+    expect(evolveTool.description).toContain("record_decision");
+    expect(evolveTool.description).toContain("workstream");
+    expect(mock.hooks.context?.length).toBe(1);
+    expect(mock.hooks.title?.length).toBe(1);
+    expect(mock.hooks.compaction?.length).toBe(1);
+    expect(mock.hooks["execute.before"]?.length).toBe(1);
+    expect(mock.hooks["execute.after"]?.length).toBe(1);
+    expect(mock.commands.map((c) => c.name)).toEqual(["evolve"]);
+  });
+});
+
+describe("context injection", () => {
+  test("injects on the first user turn only, caches per message, preserves memo parts, and strips on title", async () => {
+    seedWorkstreamSnapshot("ses_prev", "memo-db", "Develop memory storage", "Develop memory storage");
+
+    // First turn of a new session with a clear token match to the workstream key -> auto-attach + resume.
+    const first = userMsg("m1", "please continue memo-db");
+    const event = { sessionID: "ses_new1", messages: [first] };
+    await runContext(event);
+    expect(first.content.length).toBe(2);
+    const injected: any = first.content[0];
+    expect(injected.type).toBe("text");
+    expect(injected.metadata).toEqual({ evolve: "context", mode: "first" });
+    expect(injected.text.startsWith("<evolve-context>")).toBe(true);
+    expect(injected.text.trimEnd().endsWith("</evolve-context>")).toBe(true);
+    expect(injected.text).toContain("Workstream: memo-db — Develop memory storage");
+    expect(injected.text).toContain("Previous session snapshot");
+    expect(injected.text).toContain("Trust: high — git verified");
+    expect(injected.text.length).toBeLessThanOrEqual(1500);
+
+    // Second call on the same (already injected) message object is a no-op.
+    await runContext(event);
+    expect(first.content.length).toBe(2);
+
+    // Fresh copy of the same message (next model step) gets the cached block injected again.
+    const fresh = userMsg("m1", "please continue memo-db");
+    const eventFresh = { sessionID: "ses_new1", messages: [fresh] };
+    await runContext(eventFresh);
+    expect(fresh.content.length).toBe(2);
+    expect((fresh.content[0] as any).text).toBe(injected.text);
+
+    // Subsequent user turn in the same session: no second evolve block.
+    const next = userMsg("m2", "now do the next thing");
+    const eventNext = { sessionID: "ses_new1", messages: [fresh, next] };
+    await runContext(eventNext);
+    expect(next.content.length).toBe(1);
+
+    // Title hook strips both evolve and memo synthetic parts.
+    const titleMsg: any = {
+      role: "user",
+      content: [
+        { type: "text", text: "<memo-context>...</memo-context>", metadata: { memo: "context" } },
+        { type: "text", text: "<evolve-context>...</evolve-context>", metadata: { evolve: "context", mode: "first" } },
+        { type: "text", text: "real title text" },
+      ],
+    };
+    await mock.hooks.title[0]({ messages: [titleMsg] });
+    expect(titleMsg.content.length).toBe(1);
+    expect(titleMsg.content[0].text).toBe("real title text");
+  });
+
+  test("memo synthetic part is ignored as user text and preserved alongside evolve", async () => {
+    const memoPart = { type: "text", text: "<memo-context>prefs</memo-context>", metadata: { memo: "context" } };
+    const msg = userMsg("m_memo", "continue memo-db", [memoPart]);
+    const event = { sessionID: "ses_new2", messages: [msg] };
+    await runContext(event);
+    expect(msg.content.length).toBe(3);
+    const evolveParts = msg.content.filter((p: any) => p?.metadata?.evolve);
+    expect(evolveParts.length).toBe(1);
+    expect(msg.content.some((p: any) => p?.metadata?.memo)).toBe(true);
+    expect((evolveParts[0] as any).text).not.toContain("prefs</memo-context>");
+  });
+
+  test("new session without clear match gets candidate list rather than an auto-attached resume", async () => {
+    const msg = userMsg("m_cand", "jätkame andmebaasi arendamist");
+    const event = { sessionID: "ses_new3", messages: [msg] };
+    await runContext(event);
+    expect(msg.content.length).toBe(2);
+    const text = (msg.content[0] as any).text;
+    expect(text).toContain("Workstream candidates");
+    expect(text).not.toContain("Previous session snapshot");
+    const sess = queryAll("SELECT workstream_id FROM sessions WHERE id='ses_new3'")[0];
+    expect(sess.workstream_id).toBeNull();
+  });
+
+  test("disabled or failing CLI fails open without touching the message", async () => {
+    process.env.EVOLVE_DISABLED = "1";
+    try {
+      const m = userMsg("m_dis", "continue memo-db");
+      await runContext({ sessionID: "ses_dis", messages: [m] });
+      expect(m.content.length).toBe(1);
+    } finally {
+      delete process.env.EVOLVE_DISABLED;
+    }
+
+    const oldBin = process.env.EVOLVE_BIN;
+    process.env.EVOLVE_BIN = "/nonexistent/evolve-binary";
+    try {
+      const m = userMsg("m_fail", "continue memo-db");
+      await runContext({ sessionID: "ses_fail_open", messages: [m] });
+      expect(m.content.length).toBe(1);
+      // context title hook still works
+      const msg: any = { content: [{ type: "text", text: "x", metadata: { evolve: "context" } }, { type: "text", text: "y" }] };
+      await mock.hooks.title[0]({ messages: [msg] });
+      expect(msg.content.length).toBe(1);
+    } finally {
+      process.env.EVOLVE_BIN = oldBin;
+    }
+  });
+});
+
+describe("compaction", () => {
+  test("compaction hook pushes preserve-state prompt and pendingReinject injects on next request without a new user message", async () => {
+    seedWorkstreamSnapshot("ses_comp", "comp-ws", "Compaction workstream", "Compaction objective");
+    cliJson("session", "update", "--session", "ses_comp", "--objective", "Compaction objective",
+      "--next", "Compaction next", "--pending", "Compaction pending");
+
+    // The compaction hook asks the summarizer to preserve the working state.
+    const compEvent: any = { sessionID: "ses_comp", system: [] };
+    await mock.hooks.compaction[0](compEvent);
+    expect(compEvent.system.length).toBe(1);
+    const compText = compEvent.system[0].text;
+    expect(compText).toContain("[EVOLVE COMPACTION STATE]");
+    expect(compText).toContain("Workstream: comp-ws — Compaction workstream");
+    expect(compText).toContain("Objective: Compaction objective");
+    expect(compText).toContain("Pending: Compaction pending");
+    expect(compText).toContain("Next: Compaction next");
+
+    // Wait for the first-turn context of ses_comp? Not needed: simulate post-compaction session state by
+    // pushing session.compaction.ended (sets pendingReinject and writes a snapshot).
+    mock.pushEvent({ type: "session.compaction.ended", data: { sessionID: "ses_comp" } });
+    await waitFor(() => queryAll("SELECT id FROM session_snapshots WHERE session_id='ses_comp' AND trigger='compaction'")[0]);
+
+    // Next model request without a NEW user message: messages still contain 2 user messages (one compacted),
+    // none with an evolve part -> pendingReinject must inject mode=compaction anyway.
+    const compactedOld = { role: "assistant", content: [{ type: "text", text: "summary of earlier work" }] };
+    const oldUser = userMsg("m_c1", "earlier request");
+    const latest = userMsg("m_c2", "continue same task");
+    const event = { sessionID: "ses_comp", messages: [compactedOld, oldUser, latest] };
+    await runContext(event);
+    expect(latest.content.length).toBe(2);
+    const part: any = latest.content[0];
+    expect(part.metadata).toEqual({ evolve: "context", mode: "compaction" });
+    expect(part.text).toContain("Compaction objective");
+    expect(part.text).toContain("Workstream: comp-ws");
+
+    // pendingReinject is one-shot: a second fresh request (still 2 users, not first turn) does not inject again.
+    const followUp = userMsg("m_c2", "continue same task");
+    await runContext({ sessionID: "ses_comp", messages: [compactedOld, oldUser, followUp] });
+    expect(followUp.content.length).toBe(1);
+
+    // If the old evolve part survived compaction, do not duplicate; pendingReinject is cleared.
+    mock.pushEvent({ type: "session.compaction.ended", data: { sessionID: "ses_comp" } });
+    await sleep(120);
+    const survived = userMsg("m_c3", "continue again", [
+      { type: "text", text: "<evolve-context>old</evolve-context>", metadata: { evolve: "context", mode: "first" } },
+    ]);
+    await runContext({ sessionID: "ses_comp", messages: [oldUser, survived] });
+    expect(survived.content.filter((p: any) => p?.metadata?.evolve).length).toBe(1);
+    const afterSurvived = userMsg("m_c3", "continue again");
+    await runContext({ sessionID: "ses_comp", messages: [oldUser, survived, afterSurvived] });
+    expect(afterSurvived.content.length).toBe(1);
+  });
+
+  test("compaction hook tolerates an empty project / missing session", async () => {
+    const ev: any = { sessionID: "ses_comp_unknown", system: [] };
+    await mock.hooks.compaction[0](ev);
+    // No data for this unknown project/session -> nothing pushed.
+    expect(ev.system.length).toBe(0);
+  });
+});
+
+describe("tool hooks, snapshots and events", () => {
+  test("todowrite feeds snapshot state; rewind undo buffers evidence; execution.succeeded snapshots", async () => {
+    mock.sessionContexts.set("ses_tools", [
+      { type: "user", text: "Build storage layer" },
+      { type: "assistant", content: [{ type: "text", text: "Working on it" }] },
+    ]);
+    await mock.hooks["execute.before"][0]({
+      sessionID: "ses_tools", tool: "todowrite", id: "call_todo",
+      input: { todos: [
+        { content: "Schema", status: "completed" },
+        { content: "Validation", status: "in_progress" },
+        { content: "Tests", status: "pending" },
+      ] },
+    });
+    await mock.hooks["execute.after"][0]({ sessionID: "ses_tools", tool: "todowrite", id: "call_todo", status: "completed" });
+
+    // rewind undo (not dry-run) buffers a long-lived evidence event
+    await mock.hooks["execute.before"][0]({
+      sessionID: "ses_tools", tool: "rewind", id: "call_rw1", input: { action: "undo", paths: ["a.txt"] },
+    });
+    await mock.hooks["execute.after"][0]({ sessionID: "ses_tools", tool: "rewind", id: "call_rw1", status: "completed" });
+    // dry-run must NOT create evidence
+    await mock.hooks["execute.before"][0]({
+      sessionID: "ses_tools", tool: "rewind", id: "call_rw2", input: { action: "undo", paths: ["a.txt"], dry_run: true },
+    });
+    await mock.hooks["execute.after"][0]({ sessionID: "ses_tools", tool: "rewind", id: "call_rw2", status: "completed" });
+    // failed tool increments error counter
+    await mock.hooks["execute.before"][0]({ sessionID: "ses_tools", tool: "shell", id: "call_err", input: { command: "false" } });
+    await mock.hooks["execute.after"][0]({ sessionID: "ses_tools", tool: "shell", id: "call_err", status: "error" });
+
+    const evRow = await waitFor(() => queryAll("SELECT * FROM events WHERE session_id='ses_tools' AND type='rewind.undo'")[0]);
+    const evPayload = JSON.parse(evRow.payload_json);
+    expect(evPayload.action).toBe("undo");
+    expect(evPayload.paths).toEqual(["a.txt"]);
+    expect(queryAll("SELECT id FROM events WHERE session_id='ses_tools' AND type='rewind.undo'").length).toBe(1);
+
+    mock.pushEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_tools" } });
+    const snap = await waitFor(() => queryAll("SELECT * FROM session_snapshots WHERE session_id='ses_tools' ORDER BY id DESC")[0]);
+    expect(snap.objective).toBe("Build storage layer");
+    expect(JSON.parse(snap.state_json)).toEqual({ completed: ["Schema"], pending: ["Validation", "Tests"], blocked: [] });
+    expect(snap.next_action).toBe("Validation");
+    const counts = JSON.parse(snap.tool_counts_json);
+    expect(counts.todowrite).toBe(1);
+    expect(counts.rewind).toBe(2);
+    expect(counts.shell).toBe(1);
+    expect(snap.tool_errors).toBe(1);
+    expect(snap.trigger).toBe("execution");
+  });
+
+  test("shutdown flushes immediately; deleted archives session; disposed flushes dirty sessions", async () => {
+    // Ensure directory is cached for ses_del via a context call first.
+    const m0 = userMsg("m_del0", "hello delete");
+    await runContext({ sessionID: "ses_del", messages: [m0] });
+
+    await mock.hooks["execute.before"][0]({ sessionID: "ses_shut", tool: "edit", id: "c1", input: { path: "a.txt" } });
+    mock.pushEvent({ type: "session.execution.interrupted", data: { sessionID: "ses_shut", reason: "shutdown" } });
+    const shutdownSnap = await waitFor(() => queryAll("SELECT * FROM session_snapshots WHERE session_id='ses_shut' AND trigger='shutdown'")[0]);
+    expect(shutdownSnap).toBeTruthy();
+    expect(queryAll("SELECT status FROM sessions WHERE id='ses_shut'")[0].status).toBe("idle");
+
+    mock.pushEvent({ type: "session.deleted", data: { sessionID: "ses_del" } });
+    const delSnap = await waitFor(() => queryAll("SELECT * FROM session_snapshots WHERE session_id='ses_del' AND trigger='deleted'")[0]);
+    expect(delSnap).toBeTruthy();
+    const delSession = await waitFor(() => queryAll("SELECT status FROM sessions WHERE id='ses_del'")[0]);
+    expect(delSession.status).toBe("archived");
+
+    // disposed flushes any active dirty session
+    await mock.hooks["execute.before"][0]({ sessionID: "ses_disposed", tool: "edit", id: "c2", input: { path: "a.txt" } });
+    mock.pushEvent({ type: "server.instance.disposed", data: {} });
+    const disposedSnap = await waitFor(() => queryAll("SELECT * FROM session_snapshots WHERE session_id='ses_disposed' AND trigger='shutdown'")[0]);
+    expect(disposedSnap).toBeTruthy();
+  });
+
+  test("telemetry user message excerpts are buffered and deduped in telemetry (not events)", async () => {
+    const m = userMsg("m_tel_1", "telemetry excerpt unique-text-123");
+    await runContext({ sessionID: "ses_tel", messages: [m] });
+    // same message again (tool loop) must not duplicate
+    await runContext({ sessionID: "ses_tel", messages: [m] });
+    const row = await waitFor(() => queryAll("SELECT * FROM telemetry WHERE source_event_id LIKE 'msg:ses_tel:m_tel_1'")[0]);
+    expect(row.type).toBe("user.message.excerpt");
+    expect(JSON.parse(row.payload_json).excerpt).toContain("unique-text-123");
+    expect(queryAll("SELECT id FROM telemetry WHERE source_event_id LIKE 'msg:ses_tel:m_tel_1'").length).toBe(1);
+    expect(queryAll("SELECT id FROM events WHERE session_id='ses_tel'").length).toBe(0);
+  });
+});
+
+describe("evolve tool", () => {
+  const ctx = { sessionID: "ses_tool" };
+
+  test("validation errors are friendly and do not crash", async () => {
+    expect((await evolveTool.execute({ action: "banana" }, ctx)).content).toContain("unknown action");
+    expect((await evolveTool.execute({ action: "get_context" }, ctx)).content).toContain('requires a non-empty "query"');
+    expect((await evolveTool.execute({ action: "start_workstream" }, ctx)).content).toContain('requires "name"');
+    expect((await evolveTool.execute({ action: "attach_workstream" }, ctx)).content).toContain('requires "workstream"');
+    expect((await evolveTool.execute({ action: "update_workstream", workstream: "x" }, ctx)).content).toContain("needs at least one");
+    expect((await evolveTool.execute({ action: "record_decision" }, ctx)).content).toContain('requires "decision"');
+    expect((await evolveTool.execute({ action: "update_session_state" }, ctx)).content).toContain("needs at least one");
+  });
+
+  test("workstream, decision, state and read actions round-trip", async () => {
+    const r1 = await evolveTool.execute({ action: "get_identity" }, ctx);
+    expect(r1.metadata.exitCode).toBe(0);
+    expect(r1.content).toContain("Evolve");
+    expect(r1.content).toContain("reio-primary");
+
+    const r2 = await evolveTool.execute({
+      action: "start_workstream", name: "Tool Feature", key: "tool-feature", objective: "Build tool feature",
+    }, ctx);
+    expect(r2.metadata.exitCode).toBe(0);
+    expect(r2.content).toContain("created workstream tool-feature");
+    expect(r2.content).toContain("attached session ses_tool");
+
+    const r3 = await evolveTool.execute({ action: "attach_workstream", workstream: "tool-feature" }, ctx);
+    expect(r3.metadata.exitCode).toBe(0);
+    expect(r3.content).toContain("attached session ses_tool");
+
+    const r4 = await evolveTool.execute({ action: "get_session_resume" }, ctx);
+    expect(r4.metadata.exitCode).toBe(0);
+    expect(r4.content).toContain("Workstream: tool-feature — Build tool feature");
+
+    const r5 = await evolveTool.execute({
+      action: "record_decision", decision: "Use SQLite for tool state",
+      reasoning: ["Simple local setup"], alternatives: ["PostgreSQL"],
+    }, ctx);
+    expect(r5.metadata.exitCode).toBe(0);
+    expect(r5.content).toContain("saved decision #");
+    // tool decision used --source agent and session
+    const dec = queryAll("SELECT * FROM decisions WHERE decision='Use SQLite for tool state'")[0];
+    expect(dec.session_id).toBe("ses_tool");
+    expect(dec.source).toBe("agent");
+    expect(JSON.parse(dec.reasoning_json)).toEqual(["Simple local setup"]);
+    expect(JSON.parse(dec.alternatives_json)).toEqual(["PostgreSQL"]);
+
+    const r6 = await evolveTool.execute({ action: "get_decisions" }, ctx);
+    expect(r6.content).toContain("Use SQLite for tool state");
+    expect(r6.content).toContain("Simple local setup");
+
+    const r7 = await evolveTool.execute({ action: "get_context", query: "SQLite PostgreSQL" }, ctx);
+    expect(r7.metadata.exitCode).toBe(0);
+    expect(r7.content).toContain("Use SQLite for tool state");
+
+    const r8 = await evolveTool.execute({
+      action: "update_session_state", objective: "Ship tool integration",
+      next_action: "Run tests", pending: ["Write tests", "Update docs"],
+    }, ctx);
+    expect(r8.metadata.exitCode).toBe(0);
+    expect(r8.content).toContain("updated session ses_tool");
+
+    const r9 = await evolveTool.execute({ action: "get_project_state" }, ctx);
+    expect(r9.metadata.exitCode).toBe(0);
+    expect(r9.content).toContain("tool-feature");
+    expect(r9.content).toContain("Active decisions: 1");
+
+    const r10 = await evolveTool.execute({
+      action: "update_workstream", workstream: "tool-feature", status: "completed", objective: "Shipped tool feature",
+    }, ctx);
+    expect(r10.metadata.exitCode).toBe(0);
+    expect(r10.content).toContain("updated workstream tool-feature");
+
+    // slash command posts a resume/status card without starting a new turn
+    const cmd = mock.commands.find((c) => c.name === "evolve");
+    await cmd.execute({ sessionID: "ses_tool" });
+    const prompt = mock.prompts[mock.prompts.length - 1];
+    expect(prompt.sessionID).toBe("ses_tool");
+    expect(prompt.delivery).toBe("steer");
+    expect(prompt.resume).toBe(false);
+    expect(prompt.text).toContain("Evolve:");
+  });
+});
+
+describe("lifecycle (owner registry, periodic snapshots)", () => {
+  test("periodic timer snapshots only dirty sessions, then a new setup takes ownership and old hooks are inert", async () => {
+    const mockT = makeMock();
+    process.env.EVOLVE_SNAPSHOT_INTERVAL_MS = "40";
+    process.env.EVOLVE_SNAPSHOT_DEBOUNCE_MS = "60000";
+    process.env.EVOLVE_SNAPSHOT_MIN_INTERVAL_MS = "0";
+    await plugin.setup(mockT.ctx);
+    const tool = mockT.tools.find((t) => t.name === "evolve");
+    expect(tool).toBeTruthy();
+
+    // mark activity via a tool hook; periodic timer should pick it up without any idle/execution event
+    await mockT.hooks["execute.before"][0]({ sessionID: "ses_periodic", tool: "edit", id: "p1", input: {} });
+    const snap = await waitFor(
+      () => queryAll("SELECT * FROM session_snapshots WHERE session_id='ses_periodic' AND trigger='periodic'")[0],
+      3000,
+      30,
+    );
+    expect(snap).toBeTruthy();
+
+    // New setup supersedes mockT: old context hook must be inert, new one injects.
+    const mockU = makeMock();
+    process.env.EVOLVE_SNAPSHOT_INTERVAL_MS = "0";
+    await plugin.setup(mockU.ctx);
+    const oldMsg = userMsg("m_old", "continue memo-db");
+    await mockT.hooks.context[0]({ sessionID: "ses_owner_old", messages: [oldMsg] });
+    expect(oldMsg.content.length).toBe(1);
+
+    const newTool = mockU.tools.find((t) => t.name === "evolve");
+    expect(newTool).toBeTruthy();
+    const ident = await newTool.execute({ action: "get_identity" }, { sessionID: "ses_owner_new" });
+    expect(ident.metadata.exitCode).toBe(0);
+    expect(ident.content).toContain("Evolve");
+    // fresh owner hook still injects candidates/resume for a new session
+    const newMsg = userMsg("m_new", "continue memo-db");
+    await mockU.hooks.context[0]({ sessionID: "ses_owner_new", messages: [newMsg] });
+    expect(newMsg.content.length).toBe(2);
+
+    // A plugin instance loaded for ANOTHER workspace directory must not disable mockU,
+    // and its global event subscription must ignore sessions from other workspaces.
+    const OTHER = join(TMP, "other-work");
+    mkdirSync(OTHER, { recursive: true });
+    const mockV = makeMock(OTHER);
+    process.env.EVOLVE_SNAPSHOT_INTERVAL_MS = "0";
+    await plugin.setup(mockV.ctx);
+
+    const stillU = userMsg("m_u_still", "continue memo-db");
+    await mockU.hooks.context[0]({ sessionID: "ses_owner_u_still", messages: [stillU] });
+    expect(stillU.content.length).toBe(2);
+    expect((stillU.content[0] as any).text).toContain("Workstream: memo-db");
+
+    // mockV receives a server-wide event for a session whose real directory is WORK (not OTHER).
+    mockV.ctx.session.get = async ({ sessionID }: any) => ({
+      id: sessionID, title: "foreign", location: { directory: WORK },
+    });
+    mockV.pushEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_scope_foreign" } });
+    await sleep(120);
+    expect(queryAll("SELECT id FROM session_snapshots WHERE session_id='ses_scope_foreign'").length).toBe(0);
+
+    mockT.close();
+    mockU.close();
+    mockV.close();
+  });
+});

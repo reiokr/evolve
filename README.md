@@ -1,0 +1,123 @@
+# evolve — koostööjärjepidevus ja areng OpenCode 2 agendile
+
+Kohalik, sõltuvusteta (Python stdlib + õhuke OpenCode 2 V2 plugin) järjepidevuskiht **OpenCode 2** jaoks, mis ühendab sinu olemasolevad süsteemid:
+
+| Süsteem | Vastutus |
+|---|---|
+| **Memo** | mälu ja püsivad eelistused (`memo pref`, FTS5, `<memo-context>`) |
+| **Rewind** | failide eelnevad seisud ja `undo`/`restore` |
+| **Evolve** | **tööharud (workstreams), sessiooni snapshotid, otsused, git/rewind usaldus**, idempotentne memo-outbox; hiljem õppetunnid ja strateegiad |
+| **AGENTS.md** | stabiilsed, selgesõnalised reeglid (Evolve ei muuda) |
+
+Evolve suhtleb Memo ja Rewindiga ainult nende CLI-de (`--json`) kaudu ning hoiab oma SQLite hoidlat `~/.local/share/evolve/evolve.db` (0700/0600, WAL). Täpne spetsifikatsioon: [`docs/architecture.md`](docs/architecture.md).
+
+## Paigaldus
+
+```bash
+cd ~/projektid/evolve
+./install.sh
+```
+
+| Sihtkoht | Tüüp | Miks nii |
+|---|---|---|
+| `~/.local/bin/evolve` | sümling `evolve.py`-le | CLI on alati kättesaadav |
+| `~/.config/opencode/plugin/evolve.ts` | **koopia** projektist | OpenCode'i pluginilaadija vahemälu on tee järgi; pärast `plugin/evolve.ts` muutmist käivita uuesti `./install.sh` |
+| `~/.config/opencode/evolve.md` | koopia | lühike globaalne juhend agendile |
+
+Lisa `"/home/rk/.config/opencode/evolve.md"` faili `~/.config/opencode/opencode.jsonc` -> `instructions` loendisse (olemasolevaid kirjeid säilitades; tee enne varukoopia), seejärel `opencode reload` või taaskäivita OpenCode. Kontrolli logist `~/.local/share/opencode/log/opencode.log` (`loading plugin …/evolve.ts`).
+
+> **Enne evolve plugina kasutuselevõttu** paigalda memosse `plugin/memo.ts` ühilduvusparandus (sünteetiliste plokkide `metadata.memo || metadata.evolve` tuvastus), käivitades `~/projektid/memo/install.sh` pärast memo testide läbimist. Ilma selleta võib memo käsitleda evolve plokki kasutajatekstina/pealkirja osana. Täpsemalt `docs/architecture.md` ptk 11.1.
+
+## Mida plugin teeb
+
+- **Konteksti süst:** `<evolve-context>` lisatakse uue sessiooni **esimesel kasutajapäringul** ja **pärast compaction'it kohe järgmisel mudelipäringul** (ka ilma uue kasutajasõnumita). Plokk on piiratud eelarvega (vaikimisi 1500 tähemärki, `EVOLVE_CONTEXT_BUDGET`), sisaldab identiteeti, võimalikku Shared Understandingut, tööharu resume'i või kandidaatide loendit, aktiivseid otsuseid, `State`/`Trust` hinnangut ja hoiatusi. Tühi sisu = plokki ei lisata.
+- **Tööharud (workstreams):** uues sessioonis ei valita lihtsalt „viimast snapshot'i“, vaid tööharu. Kui esimene sõnum viitab selgelt olemasoleva tööharu key/name'ile (täpne fraas või ≥2 erinevat sisulist märksõna, mis annavad selge ülekaalu teise ees), seotakse automaatselt; muidu kuvatakse kuni 3 kandidaati ja agent kutsub `attach_workstream`, kui kasutaja jätkab ühte neist. Üks üldine sõna (nt „add“) ei seo kunagi. Uus eesmärk → `start_workstream`. Ümberseostamisel liiguvad sessiooni snapshotid uue tööharu alla ja vana tööharu osutid arvutatakse üle.
+- **Snapshotid:** automaatselt `session.execution.succeeded`/`session.idle` (debounce 2 s, min vahe 10 s), perioodiliselt 30 s järel kui aktiivsus muutus, kohe `compaction`/`deleted`/`shutdown`/`disposed` puhul; lisaks käsitsi `evolve snapshot`. Snapshot hoiab objektiivi, `completed/pending/blocked`, `next_action`, git branch/commit/clean/dirty + **`dirty_fingerprint`** (SHA-256 diff'ist + untracked sisuhash'idest), rewind checkpointi ja puudutatud failid. Muutmata sisu puhul uut rida ei teki. **Plaanita snapshot** (lugemissessioon ilma `update_session_state`/`todowrite`-ta, `has_plan=0`) ei kirjuta üle tööharu osuteid ega `next_action`'i; resume/compaction eelistavad viimast plaanilist snapshoti (`has_plan=1`).
+- **Compaction:** `session.hook("compaction")` lisab `event.system`-i lühikese „Preserve this working state…“ juhise (`evolve _compaction_state`) ning `session.compaction.ended` märgib sessiooni uuesti süstimiseks (`mode=compaction`).
+- **Trust:** `high` (git verified — HEAD/branch/puu või dirty_fingerprint kattub), `medium` (unverified — nt pole git-andmeid), `low` (changed since snapshot — HEAD/puu muutus või uuem rewind checkpoint; `verify files`). Ei ole absoluutne tõde, vaid aus vihje.
+- **Tööriist `evolve`** (native, `codemode: false`): `get_identity`, `get_context`, `get_project_state`, `get_session_resume`, `get_decisions`, `start_workstream`, `attach_workstream`, `update_workstream`, `record_decision`, `update_session_state`. Kõrge riskiga tegevused (kinnitamine, rollback, `forget`, `disable`, learning off) **ei ole** tööriistas — ainult CLI-s.
+- **`/evolve` käsk:** kuvab vestluses kompaktse resume/status-kaardi (`delivery:"steer", resume:false`).
+- **Telemeetria vs tõendid:** lühiajaline telemeetria (nt kasutajapäringu lühilõige, tool-sündmused, `context.injected`, sync-katsed) on `telemetry` tabelis lühikese säilitusega; pikaajalised tõendid (`events`: `rewind.undo`, otsused, hiljem õppetunnid; `decisions`) säilivad kaua. Mõlemad läbivad salatite filtri. Plugin puhverdab sündmused ja saadab `evolve _ingest` kaudu (5 s / 20 sündmuse / sessiooni lõpu kohta).
+
+## CLI
+
+Kõigil lugemiskäskudel on `--json`. Peidetud sisemised käsud (`_context`, `_compaction_state`, `_snapshot`, `_ingest`) on mõeldud pluginile.
+
+```bash
+evolve status [--cwd DIR] [--json]
+evolve identity show [--json]
+evolve resume [--cwd DIR] [--workstream KEY] [--session ID] [--json]
+
+# workstreams
+evolve workstream create NAME --objective "…" [--key slug] [--session ID] [--reassign] [--cwd DIR]
+evolve workstream list [--all] [--cwd DIR]
+evolve workstream show KEY [--cwd DIR]
+evolve workstream attach KEY --session ID [--reassign] [--cwd DIR]
+evolve workstream update KEY [--status active|paused|completed|archived] [--objective "…"] [--next "…"] [--cwd DIR]
+
+# sessions & snapshots
+evolve session update --session ID [--objective "…"] [--next "…"] [--completed X ...] [--pending X ...] [--blocked X ...] [--task-class K] [--signals-json JSON] [--cwd DIR]
+evolve session attach --session ID --workstream KEY [--reassign] [--cwd DIR]
+evolve snapshot [--session ID] [--trigger manual] [--note "…"] [--cwd DIR]
+
+# decisions
+evolve decide "Use PostgreSQL" --reason "Relational data" --reason "Vector search" --alt "SQLite" [--supersedes ID] [--session ID] [--cwd DIR]
+evolve decisions [--all] [--cwd DIR]
+evolve decision-status ID active|superseded|rejected
+
+# otsing / audit
+evolve context --query "…" [--limit 5] [--cwd DIR]
+evolve events [--session ID] [--type TYPE] [--limit N]
+evolve export > evolve-backup.jsonl
+evolve import evolve-backup.jsonl
+evolve forget --session ID | --event ID | --project [--cwd DIR] | --all [--hard]
+evolve prune [--dry-run]
+
+# memo sync outbox (idempotentne, reconciler'iga)
+evolve sync [--force] [--check] [--cwd DIR] [--json]
+```
+
+### Sync outbox (`sync_operations`)
+
+Memo ja Evolve on kaks sõltumatut SQLite hoidlat. Kõik tulevased memo-kirjutused (õppetundide kinnitamine/tagasilükkamine/profiili rollback) käivad läbi `sync_operations` outbox'i: olekud `pending → applied / failed / reconciled`. `run_sync()` kontrollib enne kirjutamist `memo pref list --json --cwd …` reconciler'iga, kas soovitud olek on memos juba olemas (krahv katkestuse korral → `reconciled` ilma teise kirjutuseta), täidab `memo pref set/remove`, kordab `failed` op'e backoff'iga (`sync.retry_backoff_seconds`, vaikimisi `[5, 30, 300]`) ja on `--force`/korduskutsetel ohutu. `evolve status` ja `<evolve-context>` näitavad ootel/ebaõnnestunud op'e; kasutaja käivitab `evolve sync`. Outbox'i skeem, mootor ja testid on valmis juba enne esimest reaalset kirjutajat (etapp 3).
+
+## Hoidla ja seadistus
+
+- Hoidla: `EVOLVE_HOME` või `~/.local/share/evolve` (0700), `evolve.db` (0600, WAL, `flock` alglaadimine).
+- Keskkond: `EVOLVE_BIN` (plugin, vaikimisi `/home/rk/.local/bin/evolve`), `EVOLVE_CONTEXT_BUDGET` (1500, 300–4000), `EVOLVE_DISABLED=1` (kõik plugina hookid no-op), `MEMO_BIN`, `REWIND_BIN`; testides `MEMO_HOME`, `REWIND_HOME`, `EVOLVE_HOME`.
+- Seadistused `settings` tabelis: `learning.enabled` (true), `learning.recurrence_sessions` (2), `learning.recurrence_tasks` (2), `snapshot.interval_seconds` (30), `snapshot.debounce_seconds` (2), `snapshot.min_interval_seconds` (10), `snapshot.keep_per_session` (20), `telemetry.retention_days` (14), `events.retention_days` (365), `sync.retry_backoff_seconds` (`[5, 30, 300]`), `project.disabled` (false). Plugin'i ajastite testülekirjutused: `EVOLVE_SNAPSHOT_DEBOUNCE_MS`, `EVOLVE_SNAPSHOT_MIN_INTERVAL_MS`, `EVOLVE_SNAPSHOT_INTERVAL_MS`, `EVOLVE_INGEST_DEBOUNCE_MS`.
+- Hoidla skeem (etapp 1–2, `user_version=2`): `identities`, `identity_versions`, `projects`, `workstreams`, `sessions`, `session_snapshots` (sh `has_plan`), `decisions`, `events`, `telemetry`, `sync_operations`, `project_understanding(_versions)`, `settings`.
+
+## Testid
+
+```bash
+cd ~/projektid/evolve
+/usr/bin/python3 -m unittest discover -s tests -v     # 27 testi (evolve.py)
+bun test ./tests/test_plugin.ts                      # 13 testi (plugin/evolve.ts)
+```
+
+Testid kasutavad ajutist `EVOLVE_HOME`/`MEMO_HOME`/`REWIND_HOME` ja ajutisi git-hoidlaid ega puutu päris andmeid. Regressioon:
+
+```bash
+cd ~/projektid/memo && /usr/bin/python3 -m unittest discover -s tests -v && bun test ./tests/test_plugin.ts
+cd ~/projektid/rewind && /usr/bin/python3 -m unittest discover -s tests -v && bun test ./tests/test_plugin.ts
+```
+
+## Etapid
+
+- **Etapp 1 (see kood):** workstreamid, snapshotid, otsused, trust/drift + `dirty_fingerprint`, kontekst ja compaction, sync-outbox'i mootor + reconciler, plugin + testid.
+- **Etapp 2:** identiteedi versioonimine + `rollback-profile`, Shared Understanding CLI (`evolve understanding …`), `evolve profile`, `evolve web`, `learning on/off`, `disable --project`.
+- **Etapp 3:** tagasiside, Reflection/õppetunnid (toetav/vastuoluline tõend → `disputed`), memo pref kinnitus/tagasilükkamine läbi outbox'i, Collaboration Friction Score.
+- **Etapp 4:** tingimuslikud strateegiad (`applicable_when`/`avoid_when`), opt-in A/B eksperiment, kontekstipõhine raport.
+- **Etapp 5:** Experience Network (kohalik eksport/import `untrusted`, võrk hiljem).
+
+Täpsem: [`docs/architecture.md`](docs/architecture.md), hindamise juhend [`docs/eval.md`](docs/eval.md).
+
+## Tõrkeotsing
+
+- **`evolve: command not found`** — lisa `~/.local/bin` PATH-i või kasuta `~/.local/bin/evolve`.
+- **Plokki ei tule** — vaata, kas plugin laaditi (`grep "evolve.ts" ~/.local/share/opencode/log/opencode.log`); kontrolli käsitsi `evolve _context --session ses_test --mode first --query "test"` ja `evolve resume`; uues projektis ilma tööharude/otsusteta on plokk õigesti tühi.
+- **Plugin ei reageeri kohe pärast muudatust** — `plugin/evolve.ts` on paigaldatud koopiana; käivita `./install.sh` uuesti.
+- **Trust on `low` ootamatult** — kontrolli `git status`/HEAD muutust ja `rewind list --path <projekt>`; see on kavatsuslik signaal `verify files`.
+- **Memo sync ebaõnnestus** — `evolve status` näitab pending/failed arvu; `evolve sync` kordab ohutult (`--json` detailideks).
+- **Aegunud snapshot** — `evolve snapshot --session ID --cwd DIR` loob viimasega võrreldes erineva ainult siis, kui sisu muutus (dedupe).

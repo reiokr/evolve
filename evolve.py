@@ -1,0 +1,3475 @@
+#!/usr/bin/env python3
+"""evolve — collaboration continuity & evolution layer for OpenCode 2.
+
+Local-first, dependency-free (Python stdlib) companion to `memo` (memory /
+preferences) and `rewind` (file checkpoints). Evolve restores the working
+state of previous sessions (workstreams, snapshots, decisions, git/rewind
+trust), syncs confirmed rules to Memo through an idempotent outbox, and keeps
+operational telemetry separate from long-lived collaboration evidence.
+
+Storage lives in ~/.local/share/evolve/evolve.db (override with EVOLVE_HOME).
+Run `evolve --help` or `evolve <command> --help` for usage.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import unicodedata
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterator
+
+VERSION = "0.1.0"
+
+PRIMARY_IDENTITY = "reio-primary"
+DEFAULT_CONTEXT_BUDGET = 1500
+MIN_CONTEXT_BUDGET = 300
+MAX_CONTEXT_BUDGET = 4000
+DEFAULT_COMPACTION_BUDGET = 800
+DEFAULT_SYNC_BACKOFF = [5, 30, 300]
+
+DEFAULT_IDENTITY_PROPERTIES = {
+    "continuity": True,
+    "adaptive_behavior": True,
+    "cross_project_memory": True,
+    "cross_model_identity": True,
+}
+
+STOPWORDS = {
+    # Generic grammar / conversational words (never enough on their own to identify a workstream).
+    "ja", "on", "ei", "et", "see", "kui", "ka", "ma", "sa", "ta", "me", "te", "nad",
+    "the", "a", "an", "to", "of", "and", "or", "in", "for", "with", "without", "from",
+    "into", "on", "at", "by", "as", "is", "are", "was", "were", "be", "been", "it",
+    "its", "this", "that", "these", "those", "we", "our", "my", "your", "their",
+    "let", "lets", "please", "palun", "voiks", "voime", "jätkame", "jätka",
+    "continue", "develop", "development",
+    # Generic verbs / nouns common to almost every task description.
+    "add", "adds", "added", "new", "use", "using", "make", "makes", "fix", "fixes",
+    "update", "updates", "implement", "implements", "create", "creates", "run",
+    "runs", "test", "tests", "testing", "file", "files", "code", "app", "apps",
+    "application", "data", "model", "models", "feature", "features",
+    "task", "tasks", "work", "project", "projects", "repo", "repository", "simple",
+    "small", "also", "only", "just", "more", "most", "some", "any", "all", "each",
+    "per", "via", "based", "todo", "todos", "when", "then", "will", "should", "need",
+    "needs", "want", "can", "do", "does", "done", "have", "has", "had", "but",
+}
+
+KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_ERROR_CODE_RE = re.compile(r"\b(?:[A-Z][A-Z0-9_]{2,}|errno[- ]?\d+|E\d{2,3})\b")
+
+# Same secret patterns as memo.py (local copy; no cross-project imports).
+_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("OpenAI-style key", re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9_-]{12,}")),
+    ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("generic secret", re.compile(
+        r"(?i)\b(?:api[_-]?key|apikey|secret|password|passwd|access[_-]?token|auth[_-]?token|bearer)"
+        r"\s*[:=]\s*['\"]?[A-Za-z0-9_\-./+]{16,}"
+    )),
+    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
+    ("Bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_\-./+]{16,}")),
+]
+
+
+class EvolveError(Exception):
+    """User-facing error."""
+
+
+# --------------------------------------------------------------------------- paths / helpers
+
+
+def store_dir() -> Path:
+    return Path(os.environ.get("EVOLVE_HOME") or (Path.home() / ".local/share/evolve")).expanduser()
+
+
+def db_path() -> Path:
+    return store_dir() / "evolve.db"
+
+
+def memo_bin() -> str:
+    return os.environ.get("MEMO_BIN") or "/home/rk/.local/bin/memo"
+
+
+def rewind_bin() -> str:
+    return os.environ.get("REWIND_BIN") or "/home/rk/.local/bin/rewind"
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def json_dump(obj: Any) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def _collapse(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _truncate(text: str, limit: int) -> str:
+    text = str(text or "")
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit == 1:
+        return "…"
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _norm_ws(text: Any) -> str:
+    return _collapse(text)
+
+
+def fmt_time(ts: Any) -> str:
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return "unknown"
+
+
+def fmt_ago(ts: Any, now: float | None = None) -> str:
+    try:
+        delta = max(0.0, (now if now is not None else now_ts()) - float(ts))
+    except Exception:
+        return "unknown"
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    return f"{int(delta // 86400)}d ago"
+
+
+def _short_hash(value: Any, n: int = 7) -> str:
+    s = str(value or "")
+    return s[:n] if s else "none"
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _loads_json(text: Any, default: Any) -> Any:
+    if text is None or text == "":
+        return default
+    if not isinstance(text, str):
+        return text
+    try:
+        val = json.loads(text)
+    except Exception:
+        return default
+    if isinstance(default, list) and not isinstance(val, list):
+        return default
+    if isinstance(default, dict) and not isinstance(val, dict):
+        return default
+    return val
+
+
+def slugify(name: str) -> str:
+    norm = unicodedata.normalize("NFKD", str(name or ""))
+    norm = "".join(ch for ch in norm if not unicodedata.combining(ch))
+    norm = norm.lower()
+    norm = re.sub(r"[^a-z0-9]+", "-", norm).strip("-")
+    if not norm:
+        norm = "workstream"
+    norm = norm[:48].strip("-")
+    return norm or "workstream"
+
+
+def validate_workstream_key(key: str) -> str:
+    k = str(key or "").strip().lower()
+    if not KEY_RE.match(k):
+        raise EvolveError(f"invalid workstream key {key!r}: use 1-48 chars [a-z0-9-], starting with a letter/digit")
+    return k
+
+
+def tokenize(text: Any) -> set[str]:
+    norm = unicodedata.normalize("NFKD", str(text or ""))
+    norm = "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+    return {t for t in re.findall(r"[a-z0-9]+", norm) if t and t not in STOPWORDS}
+
+
+# --------------------------------------------------------------------------- sanitising / secrets
+
+
+def redact_text(text: Any) -> str:
+    s = str(text if text is not None else "")
+    for _label, rx in _SECRET_PATTERNS:
+        s = rx.sub("[redacted]", s)
+    return s
+
+
+def sanitize_text(text: Any, max_chars: int | None = None, collapse: bool = False) -> str:
+    s = redact_text(text)
+    if collapse:
+        s = _collapse(s)
+    if max_chars is not None and len(s) > max_chars:
+        s = _truncate(s, max_chars)
+    return s
+
+
+def _clean_payload_value(value: Any, depth: int = 0) -> Any:
+    if depth > 6:
+        return "[truncated]"
+    if isinstance(value, str):
+        return sanitize_text(value, 2000)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if isinstance(value, list):
+        return [_clean_payload_value(v, depth + 1) for v in value[:50]]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for i, (k, v) in enumerate(value.items()):
+            if i >= 100:
+                break
+            out[str(k)[:100]] = _clean_payload_value(v, depth + 1)
+        return out
+    return sanitize_text(str(value), 500)
+
+
+def safe_payload_json(obj: Any, max_total: int = 32000) -> str:
+    cleaned = _clean_payload_value(obj if obj is not None else {})
+    text = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+    if len(text) > max_total:
+        text = json.dumps({"truncated": True, "chars": len(text)}, ensure_ascii=False, separators=(",", ":"))
+    return text
+
+
+# --------------------------------------------------------------------------- store / schema
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS identities (
+    identity_id     TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    owner           TEXT NOT NULL,
+    version         INTEGER NOT NULL DEFAULT 1,
+    properties_json TEXT NOT NULL,
+    created_ts      REAL NOT NULL,
+    updated_ts      REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS identity_versions (
+    identity_id  TEXT NOT NULL,
+    version      INTEGER NOT NULL,
+    ts           REAL NOT NULL,
+    reason       TEXT NOT NULL,
+    profile_json TEXT NOT NULL,
+    PRIMARY KEY (identity_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    root          TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    first_seen_ts REAL NOT NULL,
+    last_seen_ts  REAL NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS workstreams (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id       INTEGER NOT NULL REFERENCES projects(id),
+    key              TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    objective        TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'active'
+                       CHECK (status IN ('active','paused','completed','archived')),
+    next_action      TEXT,
+    last_session_id  TEXT,
+    last_snapshot_id INTEGER,
+    created_ts       REAL NOT NULL,
+    updated_ts       REAL NOT NULL,
+    completed_ts     REAL,
+    UNIQUE (project_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_workstreams_project_status
+    ON workstreams(project_id, status, updated_ts DESC);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id                   TEXT PRIMARY KEY,
+    project_id           INTEGER NOT NULL REFERENCES projects(id),
+    workstream_id        INTEGER REFERENCES workstreams(id),
+    identity_id          TEXT NOT NULL REFERENCES identities(identity_id),
+    status               TEXT NOT NULL DEFAULT 'active'
+                           CHECK (status IN ('active','idle','archived')),
+    title                TEXT,
+    model_json           TEXT,
+    task_class           TEXT,
+    task_signals_json    TEXT NOT NULL DEFAULT '{}',
+    objective            TEXT,
+    next_action          TEXT,
+    manual_json          TEXT,
+    context_injections   INTEGER NOT NULL DEFAULT 0,
+    context_chars_total  INTEGER NOT NULL DEFAULT 0,
+    created_ts           REAL NOT NULL,
+    updated_ts           REAL NOT NULL,
+    ended_ts             REAL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_workstream ON sessions(workstream_id, updated_ts DESC);
+
+CREATE TABLE IF NOT EXISTS session_snapshots (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id               TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    project_id               INTEGER NOT NULL REFERENCES projects(id),
+    workstream_id            INTEGER REFERENCES workstreams(id),
+    has_plan                 INTEGER NOT NULL DEFAULT 0,
+    ts                       REAL NOT NULL,
+    trigger                  TEXT NOT NULL,
+    source                   TEXT NOT NULL CHECK (source IN ('auto','agent','user')),
+    objective                TEXT,
+    state_json               TEXT NOT NULL DEFAULT '{}',
+    next_action              TEXT,
+    decisions_json           TEXT NOT NULL DEFAULT '[]',
+    git_branch               TEXT,
+    git_commit               TEXT,
+    working_tree_clean       INTEGER,
+    dirty_files_json         TEXT NOT NULL DEFAULT '[]',
+    dirty_fingerprint        TEXT,
+    dirty_fingerprint_status TEXT NOT NULL DEFAULT 'unavailable'
+                               CHECK (dirty_fingerprint_status IN ('ok','truncated','unavailable')),
+    rewind_last_checkpoint   INTEGER,
+    rewind_paths_json        TEXT NOT NULL DEFAULT '[]',
+    rewind_path_count        INTEGER NOT NULL DEFAULT 0,
+    tool_counts_json         TEXT NOT NULL DEFAULT '{}',
+    tool_errors              INTEGER NOT NULL DEFAULT 0,
+    content_hash             TEXT NOT NULL,
+    note                     TEXT,
+    created_ts               REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_snap_session_ts ON session_snapshots(session_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_snap_workstream_ts ON session_snapshots(workstream_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_snap_project_ts ON session_snapshots(project_id, ts DESC);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id         INTEGER NOT NULL REFERENCES projects(id),
+    workstream_id      INTEGER REFERENCES workstreams(id),
+    session_id         TEXT,
+    decision           TEXT NOT NULL,
+    reasoning_json     TEXT NOT NULL DEFAULT '[]',
+    alternatives_json  TEXT NOT NULL DEFAULT '[]',
+    status             TEXT NOT NULL DEFAULT 'active'
+                         CHECK (status IN ('active','superseded','rejected','proposed')),
+    supersedes         INTEGER REFERENCES decisions(id),
+    source             TEXT NOT NULL DEFAULT 'agent' CHECK (source IN ('agent','user','import')),
+    evidence_event_id  INTEGER,
+    created_ts         REAL NOT NULL,
+    updated_ts         REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_project_status
+    ON decisions(project_id, status, updated_ts DESC);
+
+CREATE TABLE IF NOT EXISTS events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts              REAL NOT NULL,
+    session_id      TEXT,
+    project_id      INTEGER,
+    identity_id     TEXT,
+    type            TEXT NOT NULL,
+    payload_json    TEXT NOT NULL DEFAULT '{}',
+    source_event_id TEXT UNIQUE,
+    created_ts      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, ts);
+CREATE INDEX IF NOT EXISTS idx_events_project_type_ts ON events(project_id, type, ts);
+
+CREATE TABLE IF NOT EXISTS telemetry (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts              REAL NOT NULL,
+    session_id      TEXT,
+    project_id      INTEGER,
+    type            TEXT NOT NULL,
+    payload_json    TEXT NOT NULL DEFAULT '{}',
+    source_event_id TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_session_ts ON telemetry(session_id, ts);
+CREATE INDEX IF NOT EXISTS idx_telemetry_type_ts ON telemetry(type, ts);
+
+CREATE TABLE IF NOT EXISTS sync_operations (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_key             TEXT NOT NULL UNIQUE,
+    target             TEXT NOT NULL CHECK (target IN ('memo')),
+    action             TEXT NOT NULL CHECK (action IN ('pref_set','pref_remove')),
+    payload_json       TEXT NOT NULL,
+    desired_state_json TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (status IN ('pending','applied','failed','reconciled')),
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    last_error         TEXT,
+    next_retry_ts      REAL,
+    created_ts         REAL NOT NULL,
+    updated_ts         REAL NOT NULL,
+    applied_ts         REAL
+);
+
+CREATE TABLE IF NOT EXISTS project_understanding (
+    project_id           INTEGER PRIMARY KEY REFERENCES projects(id),
+    vision               TEXT NOT NULL DEFAULT '',
+    principles_json      TEXT NOT NULL DEFAULT '[]',
+    priorities_json      TEXT NOT NULL DEFAULT '[]',
+    current_focus        TEXT,
+    open_questions_json  TEXT NOT NULL DEFAULT '[]',
+    version              INTEGER NOT NULL DEFAULT 1,
+    updated_ts           REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_understanding_versions (
+    project_id   INTEGER NOT NULL,
+    version      INTEGER NOT NULL,
+    ts           REAL NOT NULL,
+    reason       TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    PRIMARY KEY (project_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    scope      TEXT NOT NULL CHECK (scope IN ('global','project')),
+    scope_id   TEXT NOT NULL DEFAULT '',
+    key        TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_ts REAL NOT NULL,
+    PRIMARY KEY (scope, scope_id, key)
+);
+"""
+
+_SCHEMA_OBJECTS = (
+    "identities", "identity_versions", "projects", "workstreams", "sessions",
+    "session_snapshots", "decisions", "events", "telemetry", "sync_operations",
+    "project_understanding", "project_understanding_versions", "settings",
+)
+
+
+_SNAPSHOT_COLUMN_DDL = {
+    "has_plan": "INTEGER NOT NULL DEFAULT 0",
+}
+
+
+def _missing_snapshot_columns(conn: sqlite3.Connection) -> dict[str, str]:
+    try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(session_snapshots)").fetchall()}
+    except sqlite3.Error:
+        return dict(_SNAPSHOT_COLUMN_DDL)
+    return {name: ddl for name, ddl in _SNAPSHOT_COLUMN_DDL.items() if name not in cols}
+
+
+def _schema_ready(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN (%s)"
+                           % ",".join("?" for _ in _SCHEMA_OBJECTS), _SCHEMA_OBJECTS).fetchone()
+        if int(row["n"]) != len(_SCHEMA_OBJECTS):
+            return False
+        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 2:
+            return False
+        return not _missing_snapshot_columns(conn)
+    except sqlite3.Error:
+        return False
+
+
+def _initialize_db(conn: sqlite3.Connection) -> None:
+    """Create schema + WAL once, serialized across processes with flock."""
+    if _schema_ready(conn):
+        return
+    lock_path = store_dir() / ".init.lock"
+    lock_file = None
+    try:
+        lock_file = open(lock_path, "w")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        lock_file = None
+    try:
+        if _schema_ready(conn):
+            return
+        last_exc: Exception | None = None
+        for attempt in range(40):
+            try:
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                conn.executescript(SCHEMA)
+                ts = now_ts()
+                for col, ddl in _missing_snapshot_columns(conn).items():
+                    try:
+                        conn.execute(f"ALTER TABLE session_snapshots ADD COLUMN {col} {ddl}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
+                # v2 backfill: snapshots that carry actual state (manual fields or todos) are "planful".
+                conn.execute(
+                    "UPDATE session_snapshots SET has_plan=1"
+                    " WHERE has_plan=0 AND state_json IS NOT NULL AND state_json NOT IN ('', '{}')"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO identities(identity_id,name,owner,version,properties_json,created_ts,updated_ts)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (PRIMARY_IDENTITY, "Evolve", "reio", 1,
+                     json.dumps(DEFAULT_IDENTITY_PROPERTIES, ensure_ascii=False), ts, ts),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO identity_versions(identity_id,version,ts,reason,profile_json)"
+                    " VALUES(?,?,?,?,?)",
+                    (PRIMARY_IDENTITY, 1, ts, "initial", json.dumps({"rules": []}, ensure_ascii=False)),
+                )
+                conn.execute("PRAGMA user_version=2")
+                return
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    raise
+                last_exc = exc
+                time.sleep(0.05 * min(attempt + 1, 8))
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        if lock_file is not None:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_file.close()
+
+
+def connect() -> sqlite3.Connection:
+    root = store_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    conn = sqlite3.connect(str(db_path()), timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.isolation_level = None
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    if not _schema_ready(conn):
+        _initialize_db(conn)
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.chmod(str(db_path()) + suffix, 0o600)
+        except OSError:
+            pass
+    return conn
+
+
+@contextmanager
+def write_txn(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+
+
+# --------------------------------------------------------------------------- settings
+
+
+def get_setting(conn: sqlite3.Connection, key: str, scope: str = "global",
+                scope_id: str = "", default: Any = None) -> Any:
+    row = conn.execute(
+        "SELECT value_json FROM settings WHERE scope=? AND scope_id=? AND key=?",
+        (scope, scope_id or "", key),
+    ).fetchone()
+    if row is None:
+        return default
+    return _loads_json(row["value_json"], default if default is not None else {})
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: Any, scope: str = "global",
+                scope_id: str = "", ts: float | None = None) -> None:
+    conn.execute(
+        "INSERT INTO settings(scope,scope_id,key,value_json,updated_ts) VALUES(?,?,?,?,?)"
+        " ON CONFLICT(scope,scope_id,key) DO UPDATE SET value_json=excluded.value_json, updated_ts=excluded.updated_ts",
+        (scope, scope_id or "", key, json.dumps(value, ensure_ascii=False), ts if ts is not None else now_ts()),
+    )
+
+
+# --------------------------------------------------------------------------- subprocess / git / rewind
+
+
+def _run(cmd: list[str], cwd: str | None, timeout: float, *, text: bool = True,
+         env: dict[str, str] | None = None) -> tuple[int, Any, Any]:
+    empty: Any = "" if text else b""
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd if (cwd and os.path.isdir(cwd)) else None,
+            capture_output=True,
+            timeout=timeout,
+            text=text,
+            env=env,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, empty, "timeout"
+    except (OSError, ValueError) as exc:
+        return 127, empty, str(exc)
+
+
+def resolve_project_root(cwd: str | None = None) -> str:
+    """Git top-level of cwd, falling back to the normalized cwd path."""
+    cwd_abs = os.path.realpath(os.path.abspath(cwd or os.getcwd()))
+    try:
+        proc = subprocess.run(
+            ["git", "-C", cwd_abs, "rev-parse", "--show-toplevel"],
+            capture_output=True, timeout=1.5, text=True,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"},
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return os.path.realpath(proc.stdout.strip())
+    except Exception:
+        pass
+    return cwd_abs
+
+
+def _git_env() -> dict[str, str]:
+    return {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+
+
+def _git_read_file_digest(path: str) -> bytes:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.digest()
+
+
+def git_info(cwd: str | None = None, *, compute_fingerprint: bool = True) -> dict[str, Any]:
+    """Read-only git state + content-sensitive dirty_fingerprint (AD-13)."""
+    repo = resolve_project_root(cwd)
+    result: dict[str, Any] = {
+        "is_git": False,
+        "repo": None,
+        "branch": None,
+        "head": None,
+        "working_tree_clean": None,
+        "dirty_files": [],
+        "dirty_fingerprint": None,
+        "dirty_fingerprint_status": "unavailable",
+        "unborn": False,
+    }
+    env = _git_env()
+    rc, out, _err = _run(["git", "-C", repo, "rev-parse", "--is-inside-work-tree"], repo, 1.0, env=env)
+    if rc != 0 or str(out).strip() != "true":
+        return result
+    result["is_git"] = True
+    result["repo"] = repo
+    rc, out, _ = _run(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"], repo, 1.0, env=env)
+    if rc == 0 and str(out).strip():
+        result["branch"] = str(out).strip()
+    rc, out, _ = _run(["git", "-C", repo, "rev-parse", "--verify", "HEAD"], repo, 1.0, env=env)
+    if rc == 0 and str(out).strip():
+        result["head"] = str(out).strip()
+    else:
+        result["unborn"] = True
+
+    rc, out, _err = _run(
+        ["git", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        repo, 1.5, text=False, env=env,
+    )
+    if rc != 0 or not isinstance(out, bytes):
+        result["working_tree_clean"] = None
+        result["dirty_fingerprint_status"] = "unavailable"
+        return result
+
+    entries: list[tuple[str, str]] = []
+    tokens = out.split(b"\0")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        if len(tok) >= 4 and tok[2:3] == b" ":
+            xy = tok[:2].decode("utf-8", "replace")
+            path = tok[3:].decode("utf-8", "replace")
+            entries.append((xy, path))
+            if ("R" in xy or "C" in xy) and i + 1 < len(tokens):
+                i += 1  # skip original path of rename/copy
+        i += 1
+
+    result["working_tree_clean"] = len(entries) == 0
+    result["dirty_files"] = [p for _xy, p in entries][:50]
+    if not entries:
+        result["dirty_fingerprint_status"] = "ok"
+        return result
+    if not compute_fingerprint:
+        return result
+
+    deadline = time.monotonic() + 2.0
+    truncated = False
+
+    def remaining() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            raise TimeoutError("fingerprint budget exceeded")
+        return rem
+
+    try:
+        diff_parts: list[bytes] = []
+        if result["head"]:
+            rc, out, _ = _run(
+                ["git", "-C", repo, "diff", "--binary", "--no-ext-diff", "--no-color", "--no-renames", "HEAD"],
+                repo, remaining(), text=False, env=env,
+            )
+            if rc != 0 or not isinstance(out, bytes):
+                raise RuntimeError("git diff failed")
+            diff_parts.append(hashlib.sha256(out).digest())
+        else:
+            rc, out, _ = _run(
+                ["git", "-C", repo, "diff", "--binary", "--no-ext-diff", "--no-color", "--no-renames", "--cached"],
+                repo, remaining(), text=False, env=env,
+            )
+            if rc != 0 or not isinstance(out, bytes):
+                # Unborn repositories: fall back to hashing the empty staged diff.
+                out = b""
+            diff_parts.append(hashlib.sha256(out).digest())
+            rc, out, _ = _run(
+                ["git", "-C", repo, "diff", "--binary", "--no-ext-diff", "--no-color", "--no-renames"],
+                repo, remaining(), text=False, env=env,
+            )
+            if rc != 0 or not isinstance(out, bytes):
+                raise RuntimeError("git diff failed")
+            diff_parts.append(hashlib.sha256(out).digest())
+
+        rc, out, _ = _run(
+            ["git", "-C", repo, "ls-files", "--others", "--exclude-standard", "-z"],
+            repo, remaining(), text=False, env=env,
+        )
+        if rc != 0 or not isinstance(out, bytes):
+            raise RuntimeError("git ls-files failed")
+        untracked = sorted(p.decode("utf-8", "replace") for p in out.split(b"\0") if p)
+        u = hashlib.sha256()
+        total_size = 0
+        count = 0
+        max_files = 200
+        max_bytes = 32 * 1024 * 1024
+        for rel in untracked:
+            remaining()
+            full = os.path.join(repo, rel)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.readlink(full)
+                except OSError:
+                    target = ""
+                u.update(b"L\0" + rel.encode("utf-8", "replace") + b"\0" + target.encode("utf-8", "replace") + b"\0")
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            count += 1
+            if count > max_files or total_size + st.st_size > max_bytes:
+                truncated = True
+                u.update(
+                    b"T\0" + rel.encode("utf-8", "replace") + b"\0"
+                    + str(st.st_size).encode() + b"\0" + str(st.st_mtime_ns).encode() + b"\0"
+                )
+                continue
+            total_size += st.st_size
+            try:
+                body_digest = _git_read_file_digest(full)
+            except OSError:
+                body_digest = b""
+            u.update(b"F\0" + rel.encode("utf-8", "replace") + b"\0" + body_digest + b"\0")
+
+        h = hashlib.sha256()
+        h.update(b"diff\0")
+        for part in diff_parts:
+            h.update(part)
+        h.update(b"\0untracked\0" + u.digest())
+        result["dirty_fingerprint"] = "sha256:" + h.hexdigest()
+        result["dirty_fingerprint_status"] = "truncated" if truncated else "ok"
+        return result
+    except Exception:
+        result["dirty_fingerprint"] = None
+        result["dirty_fingerprint_status"] = "unavailable"
+        return result
+
+
+def _rewind_list(args: list[str], cwd: str, timeout: float = 1.5) -> list[dict[str, Any]]:
+    rc, out, err = _run([rewind_bin(), "list", *args, "--json"], cwd, timeout, text=True)
+    if rc != 0:
+        raise EvolveError(str(err).strip() or f"rewind list exited with {rc}")
+    try:
+        data = json.loads(out)
+    except Exception as exc:
+        raise EvolveError(f"invalid rewind JSON: {exc}") from exc
+    if not isinstance(data, list):
+        raise EvolveError("rewind list returned non-list JSON")
+    return [d for d in data if isinstance(d, dict)]
+
+
+def rewind_session_info(session_id: str | None, cwd: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "available": False,
+        "last_checkpoint": None,
+        "last_ts": None,
+        "paths": [],
+        "path_count": 0,
+        "checkpoint_count": 0,
+    }
+    if not session_id:
+        return out
+    try:
+        items = _rewind_list(["--session", str(session_id), "--limit", "200"], cwd or os.getcwd())
+    except Exception:
+        return out
+    out["available"] = True
+    out["checkpoint_count"] = len(items)
+    seen: set[str] = set()
+    paths: list[str] = []
+    last_id = None
+    last_ts = None
+    for item in items:
+        cid = item.get("id")
+        if isinstance(cid, int) and (last_id is None or cid > last_id):
+            last_id = cid
+            ts = item.get("ts")
+            last_ts = float(ts) if isinstance(ts, (int, float)) else None
+        for p in item.get("paths") or []:
+            if isinstance(p, str) and p not in seen:
+                seen.add(p)
+                paths.append(p)
+    out["last_checkpoint"] = last_id
+    out["last_ts"] = last_ts
+    out["paths"] = paths[:50]
+    out["path_count"] = len(paths)
+    return out
+
+
+def rewind_project_latest(project_root: str) -> dict[str, Any] | None:
+    """Latest rewind checkpoint touching project_root, or None (best effort)."""
+    try:
+        items = _rewind_list(["--path", project_root, "--limit", "1"], project_root)
+    except Exception:
+        return None
+    if not items:
+        return None
+    item = items[0]
+    ts = item.get("ts")
+    return {"id": item.get("id"), "ts": float(ts) if isinstance(ts, (int, float)) else None}
+
+
+# --------------------------------------------------------------------------- memo integration / sync outbox
+
+
+def _memo_pref_list(cwd: str, timeout: float = 2.0) -> list[dict[str, Any]]:
+    rc, out, err = _run([memo_bin(), "pref", "list", "--json", "--cwd", cwd], cwd, timeout, text=True)
+    if rc != 0:
+        raise EvolveError(str(err).strip() or f"memo pref list exited with {rc}")
+    try:
+        data = json.loads(out)
+    except Exception as exc:
+        raise EvolveError(f"invalid memo JSON: {exc}") from exc
+    if isinstance(data, dict):
+        prefs = data.get("preferences") or []
+    elif isinstance(data, list):
+        prefs = data
+    else:
+        prefs = []
+    return [p for p in prefs if isinstance(p, dict)]
+
+
+def _matching_prefs(prefs: list[dict[str, Any]], desired: dict[str, Any]) -> list[dict[str, Any]]:
+    key = desired.get("key")
+    scope = desired.get("scope")
+    root = desired.get("project_root")
+    root_real = os.path.realpath(str(root)) if root else None
+    out: list[dict[str, Any]] = []
+    for p in prefs:
+        if p.get("key") != key or p.get("scope") != scope:
+            continue
+        if scope == "project" and root_real:
+            pr = p.get("project_root")
+            if pr and os.path.realpath(str(pr)) != root_real:
+                continue
+        out.append(p)
+    return out
+
+
+def _desired_satisfied(prefs: list[dict[str, Any]], desired: dict[str, Any]) -> bool:
+    matches = _matching_prefs(prefs, desired)
+    text = desired.get("text")
+    if text is None:
+        return len(matches) == 0
+    want = _norm_ws(text)
+    return any(_norm_ws(p.get("body", "")) == want for p in matches)
+
+
+def enqueue_sync_op(conn: sqlite3.Connection, op_key: str, action: str,
+                    payload: dict[str, Any], desired_state: dict[str, Any],
+                    ts: float | None = None) -> sqlite3.Row:
+    """Insert (or reuse) an idempotent memo sync operation. Caller owns the transaction."""
+    if action not in ("pref_set", "pref_remove"):
+        raise EvolveError(f"unsupported sync action {action!r}")
+    ts = ts if ts is not None else now_ts()
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_operations(op_key,target,action,payload_json,desired_state_json,status,attempts,created_ts,updated_ts)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (op_key, "memo", action,
+         json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+         json.dumps(desired_state, ensure_ascii=False, separators=(",", ":")),
+         "pending", 0, ts, ts),
+    )
+    row = conn.execute("SELECT * FROM sync_operations WHERE op_key=?", (op_key,)).fetchone()
+    if row is None:
+        raise EvolveError("failed to enqueue sync operation")
+    return row
+
+
+def _memo_apply_op(op: sqlite3.Row, payload: dict[str, Any], desired: dict[str, Any], cwd: str,
+                   timeout: float = 10.0) -> tuple[int, str, str]:
+    action = op["action"]
+    key = str(desired.get("key") or payload.get("key") or "")
+    scope = str(desired.get("scope") or payload.get("scope") or "global")
+    project_root = desired.get("project_root") or payload.get("project_root")
+    if action == "pref_set":
+        text = desired.get("text")
+        if text is None:
+            return 1, "", "pref_set desired text is null"
+        args = [memo_bin(), "pref", "set", key, str(text), "--json"]
+        if scope == "project":
+            args += ["--project", "--cwd", os.path.realpath(str(project_root)) if project_root else cwd]
+        else:
+            args += ["--cwd", os.path.realpath(str(project_root)) if project_root else cwd]
+    else:
+        args = [memo_bin(), "pref", "remove", key, "--json"]
+        if scope == "project":
+            args += ["--scope", "project", "--cwd", os.path.realpath(str(project_root)) if project_root else cwd]
+        elif scope == "global":
+            args += ["--scope", "global", "--cwd", os.path.realpath(str(project_root)) if project_root else cwd]
+        else:
+            args += ["--cwd", os.path.realpath(str(project_root)) if project_root else cwd]
+    rc, out, err = _run(args, cwd, timeout, text=True)
+    return rc, str(out or ""), str(err or "")
+
+
+def sync_summary(conn: sqlite3.Connection) -> dict[str, int]:
+    counts = {s: 0 for s in ("pending", "applied", "failed", "reconciled")}
+    for row in conn.execute("SELECT status, COUNT(*) AS n FROM sync_operations GROUP BY status"):
+        if row["status"] in counts:
+            counts[row["status"]] = int(row["n"])
+    return counts
+
+
+def run_sync(conn: sqlite3.Connection, *, force: bool = False, check: bool = False,
+             cwd: str | None = None, now: float | None = None) -> dict[str, Any]:
+    """Process pending/failed memo ops idempotently and reconcile by reading memo state."""
+    now = now if now is not None else now_ts()
+    backoff_raw = get_setting(conn, "sync.retry_backoff_seconds", default=DEFAULT_SYNC_BACKOFF)
+    if isinstance(backoff_raw, list) and backoff_raw and all(isinstance(x, (int, float)) for x in backoff_raw):
+        backoff = [max(0.0, float(x)) for x in backoff_raw]
+    else:
+        backoff = [float(x) for x in DEFAULT_SYNC_BACKOFF]
+
+    summary: dict[str, Any] = {
+        "processed": 0, "applied": 0, "reconciled": 0, "failed": 0, "skipped": 0,
+        "ops": [], "drift": [],
+    }
+
+    if check:
+        rows = conn.execute(
+            "SELECT * FROM sync_operations WHERE status IN ('applied','reconciled') ORDER BY id"
+        ).fetchall()
+        for op in rows:
+            payload = _loads_json(op["payload_json"], {})
+            desired = _loads_json(op["desired_state_json"], {})
+            base_cwd = desired.get("project_root") or cwd or os.getcwd()
+            try:
+                prefs = _memo_pref_list(str(base_cwd))
+            except EvolveError as exc:
+                summary["drift"].append({"id": op["id"], "op_key": op["op_key"], "error": str(exc)})
+                continue
+            if not _desired_satisfied(prefs, desired if isinstance(desired, dict) else {}):
+                summary["drift"].append({
+                    "id": op["id"], "op_key": op["op_key"], "action": op["action"],
+                    "reason": "memo state does not match desired_state",
+                })
+        summary["ok"] = not summary["drift"]
+        return summary
+
+    rows = conn.execute(
+        "SELECT * FROM sync_operations WHERE status IN ('pending','failed') ORDER BY id"
+    ).fetchall()
+    for op in rows:
+        op = conn.execute("SELECT * FROM sync_operations WHERE id=?", (op["id"],)).fetchone()
+        if op is None or op["status"] not in ("pending", "failed"):
+            continue
+        if op["status"] == "failed" and not force and op["next_retry_ts"] is not None and float(op["next_retry_ts"]) > now:
+            summary["skipped"] += 1
+            summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": op["status"], "skipped": True})
+            continue
+        payload = _loads_json(op["payload_json"], {})
+        desired = _loads_json(op["desired_state_json"], {})
+        if not isinstance(payload, dict) or not isinstance(desired, dict) or not desired.get("key"):
+            err_msg = "invalid sync operation payload"
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE sync_operations SET status='failed', attempts=attempts+1, last_error=?, updated_ts=? WHERE id=?",
+                    (err_msg, now, op["id"]),
+                )
+            summary["processed"] += 1
+            summary["failed"] += 1
+            summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "failed", "error": err_msg})
+            continue
+
+        summary["processed"] += 1
+        base_cwd = str(desired.get("project_root") or payload.get("project_root") or cwd or os.getcwd())
+
+        # 1) Reconcile against memo's actual state before writing (safe after crashes).
+        try:
+            prefs = _memo_pref_list(base_cwd)
+        except EvolveError as exc:
+            err_msg = sanitize_text(str(exc), 500, collapse=True)
+            attempts = int(op["attempts"]) + 1
+            delay = backoff[min(attempts - 1, len(backoff) - 1)]
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE sync_operations SET status='failed', attempts=?, last_error=?, next_retry_ts=?, updated_ts=?"
+                    " WHERE id=?",
+                    (attempts, err_msg, now + delay, now, op["id"]),
+                )
+            summary["failed"] += 1
+            summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "failed",
+                                   "attempts": attempts, "error": err_msg})
+            continue
+
+        if _desired_satisfied(prefs, desired):
+            attempts = int(op["attempts"]) + 1
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE sync_operations SET status='reconciled', attempts=?, last_error=NULL, next_retry_ts=NULL,"
+                    " applied_ts=COALESCE(applied_ts,?), updated_ts=? WHERE id=?",
+                    (attempts, now, now, op["id"]),
+                )
+            summary["reconciled"] += 1
+            summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "reconciled", "attempts": attempts})
+            continue
+
+        # 2) Apply via memo CLI.
+        rc, out, err = _memo_apply_op(op, payload, desired, base_cwd)
+        attempts = int(op["attempts"]) + 1
+        if rc == 0:
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE sync_operations SET status='applied', attempts=?, last_error=NULL, next_retry_ts=NULL,"
+                    " applied_ts=?, updated_ts=? WHERE id=?",
+                    (attempts, now, now, op["id"]),
+                )
+            summary["applied"] += 1
+            summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "applied", "attempts": attempts})
+            continue
+
+        combined = (str(err) + "\n" + str(out)).strip()
+        if op["action"] == "pref_remove" and "no active preference" in combined.lower():
+            with write_txn(conn):
+                conn.execute(
+                    "UPDATE sync_operations SET status='reconciled', attempts=?, last_error=NULL, next_retry_ts=NULL,"
+                    " applied_ts=COALESCE(applied_ts,?), updated_ts=? WHERE id=?",
+                    (attempts, now, now, op["id"]),
+                )
+            summary["reconciled"] += 1
+            summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "reconciled", "attempts": attempts})
+            continue
+
+        err_msg = sanitize_text(combined or f"memo exited with code {rc}", 500, collapse=True)
+        delay = backoff[min(attempts - 1, len(backoff) - 1)]
+        with write_txn(conn):
+            conn.execute(
+                "UPDATE sync_operations SET status='failed', attempts=?, last_error=?, next_retry_ts=?, updated_ts=?"
+                " WHERE id=?",
+                (attempts, err_msg, now + delay, now, op["id"]),
+            )
+        summary["failed"] += 1
+        summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "failed",
+                               "attempts": attempts, "error": err_msg})
+    return summary
+
+
+# --------------------------------------------------------------------------- identity / project / sessions
+
+
+def identity_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "identity_id": row["identity_id"],
+        "name": row["name"],
+        "owner": row["owner"],
+        "version": int(row["version"]),
+        "properties": _loads_json(row["properties_json"], dict(DEFAULT_IDENTITY_PROPERTIES)),
+    }
+
+
+def get_identity(conn: sqlite3.Connection, identity_id: str = PRIMARY_IDENTITY) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM identities WHERE identity_id=?", (identity_id,)).fetchone()
+    if row is None:
+        ts = now_ts()
+        conn.execute(
+            "INSERT INTO identities(identity_id,name,owner,version,properties_json,created_ts,updated_ts)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (identity_id, "Evolve", "reio", 1, json.dumps(DEFAULT_IDENTITY_PROPERTIES), ts, ts),
+        )
+        row = conn.execute("SELECT * FROM identities WHERE identity_id=?", (identity_id,)).fetchone()
+    return row
+
+
+def ensure_project(conn: sqlite3.Connection, cwd: str | None, ts: float | None = None) -> sqlite3.Row:
+    ts = ts if ts is not None else now_ts()
+    root = resolve_project_root(cwd)
+    name = os.path.basename(root.rstrip(os.sep)) or root
+    row = conn.execute("SELECT * FROM projects WHERE root=?", (root,)).fetchone()
+    if row is not None:
+        conn.execute("UPDATE projects SET last_seen_ts=? WHERE id=?", (ts, row["id"]))
+        return conn.execute("SELECT * FROM projects WHERE id=?", (row["id"],)).fetchone()
+    conn.execute(
+        "INSERT INTO projects(root,name,first_seen_ts,last_seen_ts) VALUES(?,?,?,?)",
+        (root, name, ts, ts),
+    )
+    return conn.execute("SELECT * FROM projects WHERE root=?", (root,)).fetchone()
+
+
+def find_project(conn: sqlite3.Connection, cwd: str | None) -> sqlite3.Row | None:
+    root = resolve_project_root(cwd)
+    return conn.execute("SELECT * FROM projects WHERE root=?", (root,)).fetchone()
+
+
+def get_session(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+
+
+def ensure_session(conn: sqlite3.Connection, session_id: str, project_id: int,
+                   ts: float | None = None, identity_id: str = PRIMARY_IDENTITY) -> sqlite3.Row:
+    ts = ts if ts is not None else now_ts()
+    row = get_session(conn, session_id)
+    if row is not None:
+        conn.execute("UPDATE sessions SET updated_ts=? WHERE id=?", (ts, session_id))
+        return get_session(conn, session_id)
+    get_identity(conn, identity_id)
+    conn.execute(
+        "INSERT INTO sessions(id,project_id,identity_id,status,created_ts,updated_ts)"
+        " VALUES(?,?,?,?,?,?)",
+        (session_id, project_id, identity_id, "active", ts, ts),
+    )
+    return get_session(conn, session_id)
+
+
+def session_dict(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["signals"] = _loads_json(d.pop("task_signals_json", "{}"), {})
+    manual_raw = d.pop("manual_json", None)
+    d["manual"] = _loads_json(manual_raw, {}) if manual_raw is not None else None
+    return d
+
+
+def session_count_snapshots(conn: sqlite3.Connection, session_id: str) -> int:
+    return int(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots WHERE session_id=?", (session_id,)).fetchone()["n"])
+
+
+# --------------------------------------------------------------------------- workstreams
+
+
+def workstream_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "project_id": int(row["project_id"]),
+        "key": row["key"],
+        "name": row["name"],
+        "objective": row["objective"] or "",
+        "status": row["status"],
+        "next_action": row["next_action"],
+        "last_session_id": row["last_session_id"],
+        "last_snapshot_id": row["last_snapshot_id"],
+        "created_ts": row["created_ts"],
+        "updated_ts": row["updated_ts"],
+        "completed_ts": row["completed_ts"],
+    }
+
+
+def find_workstream(conn: sqlite3.Connection, project_id: int, key: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM workstreams WHERE project_id=? AND key=?",
+        (project_id, str(key).strip().lower()),
+    ).fetchone()
+
+
+def active_workstreams(conn: sqlite3.Connection, project_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM workstreams WHERE project_id=? AND status='active' ORDER BY updated_ts DESC, id DESC",
+        (project_id,),
+    ).fetchall()
+
+
+def _norm_phrase(text: Any) -> str:
+    """Lowercase, diacritic-stripped text retaining word boundaries (for explicit key/name matches)."""
+    norm = unicodedata.normalize("NFKD", str(text or ""))
+    norm = "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+    return _collapse(norm)
+
+
+def _phrase_present(haystack_norm: str, phrase: str) -> bool:
+    p = _norm_phrase(phrase)
+    if not p or not haystack_norm:
+        return False
+    return re.search(r"(?<![a-z0-9])" + re.escape(p) + r"(?![a-z0-9])", haystack_norm) is not None
+
+
+def match_workstream(conn: sqlite3.Connection, ws: sqlite3.Row, query: str) -> tuple[int, set[str], bool]:
+    """Return (score, matched_meaningful_tokens, exact_key_or_name_phrase)."""
+    q = tokenize(query)
+    key_name = tokenize(f"{ws['key']} {ws['name']}")
+    objective = tokenize(ws["objective"] or "")
+    next_action = tokenize(ws["next_action"] or "")
+    title_tokens: set[str] = set()
+    titles = conn.execute(
+        "SELECT title FROM sessions WHERE workstream_id=? AND title IS NOT NULL ORDER BY updated_ts DESC LIMIT 3",
+        (ws["id"],),
+    ).fetchall()
+    for r in titles:
+        title_tokens |= tokenize(r["title"] or "")
+    matched = q & (key_name | objective | next_action | title_tokens)
+    q_norm = _norm_phrase(query)
+    exact = _phrase_present(q_norm, ws["key"]) or _phrase_present(q_norm, ws["name"])
+    score = (
+        len(q & key_name) * 3
+        + len(q & objective) * 2
+        + len(q & next_action) * 2
+        + len(q & title_tokens) * 1
+        + (10 if exact else 0)
+    )
+    return score, matched, exact
+
+
+def score_workstream(conn: sqlite3.Connection, ws: sqlite3.Row, query: str) -> int:
+    return match_workstream(conn, ws, query)[0]
+
+
+def _reconcile_workstream_pointers(conn: sqlite3.Connection, workstream_id: int, now: float) -> None:
+    """Rebuild denormalised last_session/last_snapshot/next_action from the workstream's actual snapshots."""
+    latest = conn.execute(
+        "SELECT id, session_id, next_action FROM session_snapshots WHERE workstream_id=?"
+        " ORDER BY has_plan DESC, ts DESC, id DESC LIMIT 1",
+        (workstream_id,),
+    ).fetchone()
+    if latest is not None:
+        conn.execute(
+            "UPDATE workstreams SET last_snapshot_id=?, last_session_id=?,"
+            " next_action=COALESCE(?, next_action), updated_ts=? WHERE id=?",
+            (int(latest["id"]), latest["session_id"], latest["next_action"], now, workstream_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE workstreams SET last_snapshot_id=NULL, last_session_id=NULL, updated_ts=? WHERE id=?",
+            (now, workstream_id),
+        )
+
+
+def _reassign_session_workstream(conn: sqlite3.Connection, session_id: str, new_ws_id: int,
+                                 old_ws_id: int | None, now: float) -> None:
+    """Move a session (and its snapshots) to a workstream and repair both workstreams' pointers.
+
+    Called whenever a session is attached/reassigned, including auto-attach: any earlier
+    snapshots of this session (e.g. a periodic snapshot taken before the agent created the
+    new workstream) belong to the session's chosen workstream, not to the old one.
+    """
+    affected: set[int] = set()
+    if old_ws_id is not None and int(old_ws_id) != int(new_ws_id):
+        affected.add(int(old_ws_id))
+    # All snapshots of this session belong to the session's chosen workstream. This also repairs
+    # historical snapshots that were recorded under a previously (wrongly) attached workstream.
+    rows = conn.execute(
+        "SELECT DISTINCT workstream_id FROM session_snapshots WHERE session_id=? AND workstream_id IS NOT NULL",
+        (session_id,),
+    ).fetchall()
+    for r in rows:
+        if r["workstream_id"] is not None and int(r["workstream_id"]) != int(new_ws_id):
+            affected.add(int(r["workstream_id"]))
+    conn.execute(
+        "UPDATE session_snapshots SET workstream_id=?"
+        " WHERE session_id=? AND (workstream_id IS NULL OR workstream_id != ?)",
+        (int(new_ws_id), session_id, int(new_ws_id)),
+    )
+    for old_id in affected:
+        _reconcile_workstream_pointers(conn, old_id, now)
+    _reconcile_workstream_pointers(conn, int(new_ws_id), now)
+
+
+def _pick_workstream_for_context(conn: sqlite3.Connection, project_id: int, session_row: sqlite3.Row,
+                                 mode: str, query: str, now: float) -> dict[str, Any]:
+    """Resolve/attach a workstream for a context request.
+
+    Returns {workstream: row|None, candidates: [row], auto: bool, attached: bool}.
+    Caller runs inside a write transaction.
+    """
+    ws_row = None
+    if session_row["workstream_id"] is not None:
+        ws_row = conn.execute(
+            "SELECT * FROM workstreams WHERE id=? AND project_id=?",
+            (session_row["workstream_id"], project_id),
+        ).fetchone()
+        if ws_row is not None:
+            return {"workstream": ws_row, "candidates": [], "auto": False, "attached": True}
+
+    active = active_workstreams(conn, project_id)
+    if not active:
+        return {"workstream": None, "candidates": [], "auto": False, "attached": False}
+
+    if mode == "first":
+        scored = []
+        for ws in active:
+            score, matched, exact = match_workstream(conn, ws, query)
+            scored.append((score, matched, exact, ws))
+        top = max(scored, key=lambda item: (item[0], item[3]["updated_ts"], item[3]["id"]))
+        top_score, top_matched, top_exact, top_ws = top
+        scores = sorted((item[0] for item in scored), reverse=True)
+        second = scores[1] if len(scores) > 1 else 0
+        # Auto-attach needs either an explicit key/name phrase or at least two distinct
+        # meaningful tokens AND a clear lead over the runner-up. A single generic word
+        # (e.g. "add" in another workstream's objective) must never auto-attach.
+        strong_enough = top_exact or len(top_matched) >= 2
+        if top_score >= 2 and top_score > second and strong_enough:
+            ws = top_ws
+            old_ws_id = session_row["workstream_id"]
+            conn.execute(
+                "UPDATE sessions SET workstream_id=?, updated_ts=? WHERE id=?",
+                (ws["id"], now, session_row["id"]),
+            )
+            _reassign_session_workstream(conn, session_row["id"], int(ws["id"]),
+                                         int(old_ws_id) if old_ws_id is not None else None, now)
+            return {"workstream": ws, "candidates": [], "auto": True, "attached": True}
+
+    # Ambiguous / no query match (or compaction on an unassigned session).
+    candidates = list(active[:3])
+    return {"workstream": None, "candidates": candidates, "auto": False, "attached": False}
+
+
+# --------------------------------------------------------------------------- snapshots
+
+
+def snapshot_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "session_id": row["session_id"],
+        "project_id": int(row["project_id"]),
+        "workstream_id": row["workstream_id"],
+        "has_plan": bool(row["has_plan"]) if "has_plan" in row.keys() else False,
+        "ts": row["ts"],
+        "trigger": row["trigger"],
+        "source": row["source"],
+        "objective": row["objective"],
+        "state": _loads_json(row["state_json"], {}),
+        "next_action": row["next_action"],
+        "decisions": _loads_json(row["decisions_json"], []),
+        "git_branch": row["git_branch"],
+        "git_commit": row["git_commit"],
+        "working_tree_clean": None if row["working_tree_clean"] is None else bool(row["working_tree_clean"]),
+        "dirty_files": _loads_json(row["dirty_files_json"], []),
+        "dirty_fingerprint": row["dirty_fingerprint"],
+        "dirty_fingerprint_status": row["dirty_fingerprint_status"],
+        "rewind_last_checkpoint": row["rewind_last_checkpoint"],
+        "rewind_paths": _loads_json(row["rewind_paths_json"], []),
+        "rewind_path_count": int(row["rewind_path_count"]),
+        "tool_counts": _loads_json(row["tool_counts_json"], {}),
+        "tool_errors": int(row["tool_errors"]),
+        "content_hash": row["content_hash"],
+        "note": row["note"],
+        "created_ts": row["created_ts"],
+    }
+
+
+def latest_snapshot_for_session(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM session_snapshots WHERE session_id=? ORDER BY ts DESC, id DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+
+
+def latest_snapshot_for_workstream(conn: sqlite3.Connection, workstream_id: int,
+                                   exclude_session: str | None = None) -> sqlite3.Row | None:
+    """Latest planful snapshot of the workstream (snapshots without manual state/todos are ignored)."""
+    if exclude_session:
+        return conn.execute(
+            "SELECT * FROM session_snapshots WHERE workstream_id=? AND session_id!=?"
+            " ORDER BY has_plan DESC, ts DESC, id DESC LIMIT 1",
+            (workstream_id, exclude_session),
+        ).fetchone()
+    return conn.execute(
+        "SELECT * FROM session_snapshots WHERE workstream_id=?"
+        " ORDER BY has_plan DESC, ts DESC, id DESC LIMIT 1",
+        (workstream_id,),
+    ).fetchone()
+
+
+def latest_planful_snapshot_for_session(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row | None:
+    """Latest snapshot of a session that actually carries manual state or todo data."""
+    return conn.execute(
+        "SELECT * FROM session_snapshots WHERE session_id=? AND has_plan=1"
+        " ORDER BY ts DESC, id DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+
+
+def _derive_snapshot_fields(session_row: sqlite3.Row, digest: dict[str, Any]) -> dict[str, Any]:
+    messages = digest.get("messages") if isinstance(digest.get("messages"), dict) else {}
+    first_user = messages.get("firstUser") if isinstance(messages.get("firstUser"), str) else ""
+    last_user = messages.get("lastUser") if isinstance(messages.get("lastUser"), str) else ""
+    title = digest.get("title") if isinstance(digest.get("title"), str) else ""
+    manual = _loads_json(session_row["manual_json"], {}) if session_row["manual_json"] else {}
+    if not isinstance(manual, dict):
+        manual = {}
+
+    obj_raw = manual.get("objective")
+    if not isinstance(obj_raw, str) or not obj_raw.strip():
+        obj_raw = session_row["objective"] or first_user or title or session_row["title"] or ""
+    objective = sanitize_text(obj_raw, 200, collapse=True)
+
+    raw_todos = digest.get("todos")
+    todos = raw_todos if isinstance(raw_todos, list) else None
+    derived_completed: list[str] = []
+    derived_pending: list[str] = []
+    if todos is not None:
+        for item in todos:
+            if not isinstance(item, dict):
+                continue
+            content = sanitize_text(item.get("content") or item.get("title") or "", 200, collapse=True)
+            if not content:
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            if status in ("completed", "done"):
+                derived_completed.append(content)
+            elif status in ("cancelled", "canceled"):
+                continue
+            else:
+                derived_pending.append(content)
+        derived_completed = derived_completed[:20]
+        derived_pending = derived_pending[:20]
+
+    state: dict[str, list[str]] = {}
+    for key, derived in (("completed", derived_completed), ("pending", derived_pending), ("blocked", [])):
+        manual_val = manual.get(key)
+        if isinstance(manual_val, list):
+            state[key] = [
+                sanitize_text(str(x), 200, collapse=True)
+                for x in manual_val[:20] if str(x).strip()
+            ]
+        elif todos is not None:
+            state[key] = list(derived)
+
+    next_raw = manual.get("next_action")
+    if not isinstance(next_raw, str) or not next_raw.strip():
+        pending_items = state.get("pending") or []
+        if pending_items:
+            next_raw = pending_items[0]
+        elif last_user.strip():
+            next_raw = last_user
+        else:
+            next_raw = session_row["next_action"] or ""
+    next_action = sanitize_text(next_raw, 160, collapse=True)
+
+    tool_counts_raw = digest.get("tool_counts") if isinstance(digest.get("tool_counts"), dict) else {}
+    tool_counts: dict[str, int] = {}
+    for i, (k, v) in enumerate(tool_counts_raw.items()):
+        if i >= 50:
+            break
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, (int, float)) and v >= 0:
+            tool_counts[sanitize_text(str(k), 40)] = int(v)
+    try:
+        tool_errors = max(0, int(digest.get("tool_errors") or 0))
+    except Exception:
+        tool_errors = 0
+
+    title_value = sanitize_text(title, 200, collapse=True) if isinstance(title, str) and title.strip() else None
+    model_value = digest.get("model") if isinstance(digest.get("model"), dict) else None
+    model_json = (json.dumps(_clean_payload_value(model_value), ensure_ascii=False, separators=(",", ":"))
+                  if model_value else None)
+    # A "planful" snapshot carries state the user/agent actually set (manual fields) or todo data.
+    # Read-only exploration sessions (e.g. "where did we leave off?") produce snapshots without a
+    # plan; those must not overwrite the workstream's last known state/pointers.
+    manual_fields_present = any(k in manual for k in ("objective", "next_action", "completed", "pending", "blocked"))
+    has_plan = manual_fields_present or todos is not None
+    manual_next = manual.get("next_action")
+    plan_next = bool(
+        (isinstance(manual_next, str) and manual_next.strip())
+        or any(str(x).strip() for x in (state.get("pending") or []))
+    )
+    return {
+        "objective": objective,
+        "state": state,
+        "next_action": next_action,
+        "tool_counts": tool_counts,
+        "tool_errors": tool_errors,
+        "note": sanitize_text(digest.get("note") or "", 500, collapse=True) if digest.get("note") else None,
+        "title": title_value,
+        "model_json": model_json,
+        "has_plan": has_plan,
+        "plan_next": plan_next,
+    }
+
+
+def write_snapshot(conn: sqlite3.Connection, session_id: str, cwd: str | None, trigger: str,
+                   *, source: str = "auto", digest: dict[str, Any] | None = None,
+                   note: str | None = None, ts: float | None = None) -> dict[str, Any]:
+    """Create a session snapshot (or skip if content unchanged). Manages its own transaction."""
+    ts = ts if ts is not None else now_ts()
+    digest = dict(digest or {})
+    if note is not None:
+        digest["note"] = note
+    with write_txn(conn):
+        project = ensure_project(conn, cwd, ts)
+        existing = get_session(conn, session_id)
+        project_id = int(existing["project_id"]) if existing is not None else int(project["id"])
+        session_row = ensure_session(conn, session_id, project_id, ts)
+        # reactivate idle session when new work arrives (except archived)
+        if session_row["status"] == "idle" and trigger not in ("deleted",):
+            conn.execute("UPDATE sessions SET status='active', updated_ts=? WHERE id=?", (ts, session_id))
+            session_row = get_session(conn, session_id)
+
+        fields = _derive_snapshot_fields(session_row, digest)
+        workstream_id = session_row["workstream_id"]
+        git = git_info(cwd)
+        rw = rewind_session_info(session_id, cwd)
+        decision_rows = conn.execute(
+            "SELECT id FROM decisions WHERE project_id=? AND status='active' ORDER BY updated_ts DESC, id DESC LIMIT 20",
+            (project_id,),
+        ).fetchall()
+        decision_ids = [int(r["id"]) for r in decision_rows]
+
+        fingerprint_data = {
+            "objective": fields["objective"],
+            "state": fields["state"],
+            "next_action": fields["next_action"],
+            "decision_ids": decision_ids,
+            "workstream_id": workstream_id,
+            "git": {
+                "branch": git["branch"],
+                "head": git["head"],
+                "clean": git["working_tree_clean"],
+                "dirty_fingerprint": git["dirty_fingerprint"],
+                "status": git["dirty_fingerprint_status"],
+            },
+            "rewind": {
+                "last_checkpoint": rw["last_checkpoint"],
+                "paths": rw["paths"][:50],
+                "path_count": rw["path_count"],
+            },
+            "tool_counts": fields["tool_counts"],
+            "tool_errors": fields["tool_errors"],
+        }
+        content_hash = _sha256_text(_canonical_json(fingerprint_data))
+
+        latest = latest_snapshot_for_session(conn, session_id)
+        if latest is not None and latest["content_hash"] == content_hash:
+            new_status = session_row["status"]
+            ended_ts = session_row["ended_ts"]
+            if trigger == "deleted":
+                new_status = "archived"
+                ended_ts = ts
+            elif trigger in ("idle", "execution", "shutdown") and new_status == "active":
+                new_status = "idle"
+            conn.execute(
+                "UPDATE sessions SET objective=?, next_action=?, status=?, ended_ts=?, updated_ts=?,"
+                " title=COALESCE(?, title), model_json=COALESCE(?, model_json) WHERE id=?",
+                (fields["objective"], fields["next_action"], new_status, ended_ts, ts,
+                 fields["title"], fields["model_json"], session_id),
+            )
+            conn.execute(
+                "INSERT INTO telemetry(ts,session_id,project_id,type,payload_json) VALUES(?,?,?,?,?)",
+                (ts, session_id, project_id, "snapshot.skipped",
+                 safe_payload_json({"snapshot_id": latest["id"], "trigger": trigger, "source": source})),
+            )
+            return {"skipped": "unchanged", "snapshot": snapshot_dict(latest), "trigger": trigger}
+
+        cur = conn.execute(
+            """INSERT INTO session_snapshots(
+                session_id, project_id, workstream_id, has_plan, ts, trigger, source, objective, state_json,
+                next_action, decisions_json, git_branch, git_commit, working_tree_clean,
+                dirty_files_json, dirty_fingerprint, dirty_fingerprint_status,
+                rewind_last_checkpoint, rewind_paths_json, rewind_path_count,
+                tool_counts_json, tool_errors, content_hash, note, created_ts
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                session_id, project_id, workstream_id, 1 if fields["has_plan"] else 0,
+                ts, trigger, source, fields["objective"],
+                json.dumps(fields["state"], ensure_ascii=False),
+                fields["next_action"],
+                json.dumps(decision_ids, ensure_ascii=False),
+                git["branch"], git["head"],
+                None if git["working_tree_clean"] is None else (1 if git["working_tree_clean"] else 0),
+                json.dumps(git["dirty_files"], ensure_ascii=False),
+                git["dirty_fingerprint"], git["dirty_fingerprint_status"],
+                rw["last_checkpoint"], json.dumps(rw["paths"], ensure_ascii=False), int(rw["path_count"]),
+                json.dumps(fields["tool_counts"], ensure_ascii=False), int(fields["tool_errors"]),
+                content_hash, fields["note"], ts,
+            ),
+        )
+        snapshot_id = int(cur.lastrowid)
+        new_status = session_row["status"]
+        ended_ts = session_row["ended_ts"]
+        if trigger == "deleted":
+            new_status = "archived"
+            ended_ts = ts
+        elif trigger in ("idle", "execution", "shutdown") and new_status == "active":
+            new_status = "idle"
+        conn.execute(
+            "UPDATE sessions SET objective=?, next_action=?, status=?, ended_ts=?, updated_ts=?,"
+            " title=COALESCE(?, title), model_json=COALESCE(?, model_json) WHERE id=?",
+            (fields["objective"], fields["next_action"], new_status, ended_ts, ts,
+             fields["title"], fields["model_json"], session_id),
+        )
+        if workstream_id is not None and fields["has_plan"]:
+            next_value = fields["next_action"] if fields["plan_next"] else None
+            conn.execute(
+                "UPDATE workstreams SET last_session_id=?, last_snapshot_id=?,"
+                " next_action=COALESCE(?, next_action), updated_ts=? WHERE id=?",
+                (session_id, snapshot_id, next_value or None, ts, workstream_id),
+            )
+        conn.execute(
+            "INSERT INTO telemetry(ts,session_id,project_id,type,payload_json) VALUES(?,?,?,?,?)",
+            (ts, session_id, project_id, "snapshot.created",
+             safe_payload_json({"snapshot_id": snapshot_id, "trigger": trigger, "source": source,
+                                "workstream_id": workstream_id})),
+        )
+        row = conn.execute("SELECT * FROM session_snapshots WHERE id=?", (snapshot_id,)).fetchone()
+        return {"skipped": None, "snapshot": snapshot_dict(row), "trigger": trigger}
+
+
+# --------------------------------------------------------------------------- trust / drift
+
+
+def compute_trust(snapshot: dict[str, Any], cwd: str | None, *,
+                  rewind_latest: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Combine git + rewind evidence into a high/medium/low trust assessment."""
+    cur = git_info(cwd)
+    reasons: list[str] = []
+    level = "medium"
+    detail = "git unavailable (unverified)"
+    drift_git = False
+    drift_rewind = False
+
+    snap_head = snapshot.get("git_commit")
+    snap_clean = snapshot.get("working_tree_clean")
+    snap_branch = snapshot.get("git_branch")
+    snap_fp = snapshot.get("dirty_fingerprint")
+    snap_fp_status = snapshot.get("dirty_fingerprint_status")
+    has_snap_git = snap_head is not None or snap_clean is not None
+
+    if not cur["is_git"]:
+        level = "medium"
+        reasons.append("no git data")
+        detail = "git unavailable (unverified)"
+    elif not has_snap_git:
+        level = "medium"
+        reasons.append("snapshot has no git data")
+        detail = "snapshot had no git data (unverified)"
+    else:
+        head_changed = snap_head != cur["head"]
+        branch_changed = (snap_branch is not None and cur["branch"] is not None and snap_branch != cur["branch"])
+        clean_changed = bool(snap_clean) != bool(cur["working_tree_clean"])
+        if head_changed or branch_changed or clean_changed:
+            level = "low"
+            drift_git = True
+            reasons.append("changed since snapshot (verify files)")
+            detail = (
+                f"snapshot at {_short_hash(snap_head)} "
+                f"{'clean' if snap_clean else ('dirty' if snap_clean is False else 'unknown')}; "
+                f"now {_short_hash(cur['head'])} "
+                f"{'clean' if cur['working_tree_clean'] else 'dirty'} — verify files"
+            )
+        elif cur["working_tree_clean"]:
+            level = "high"
+            reasons.append("git verified")
+            detail = f"git {_short_hash(cur['head'])} clean (matches snapshot)"
+        else:
+            have_both_fp = bool(
+                snap_fp and cur["dirty_fingerprint"]
+                and snap_fp_status == "ok" and cur["dirty_fingerprint_status"] == "ok"
+            )
+            if have_both_fp and snap_fp == cur["dirty_fingerprint"]:
+                level = "high"
+                reasons.append("git verified")
+                detail = f"git {_short_hash(cur['head'])} dirty, fingerprint matches snapshot"
+            elif have_both_fp:
+                level = "low"
+                drift_git = True
+                reasons.append("working tree changed since snapshot (verify files)")
+                detail = (
+                    f"snapshot at {_short_hash(snap_head)} dirty, fingerprint differs from current "
+                    f"working tree — verify files"
+                )
+            else:
+                level = "medium"
+                reasons.append("working tree fingerprint incomplete")
+                detail = f"git {_short_hash(cur['head'])} dirty, fingerprint unverified"
+
+    rw = rewind_latest if rewind_latest is not None else None
+    if rw and snapshot.get("ts") is not None:
+        try:
+            if rw.get("ts") is not None and float(rw["ts"]) > float(snapshot["ts"]) + 0.001:
+                drift_rewind = True
+                reasons.append("new rewind checkpoint after snapshot")
+                if level != "low":
+                    level = "low"
+                    detail = f"rewind checkpoint #{rw.get('id')} newer than snapshot — verify files"
+        except Exception:
+            pass
+
+    if level == "high":
+        phrase = "git verified"
+    elif level == "low":
+        phrase = "changed since snapshot (verify files)"
+    else:
+        phrase = "unverified (" + "; ".join(reasons or ["no git data"]) + ")"
+    return {
+        "level": level,
+        "phrase": phrase,
+        "detail": detail,
+        "reasons": reasons,
+        "drift": {"git": drift_git, "rewind": drift_rewind},
+        "git_now": {
+            "is_git": cur["is_git"], "branch": cur["branch"], "head": cur["head"],
+            "clean": cur["working_tree_clean"], "fingerprint_status": cur["dirty_fingerprint_status"],
+        },
+    }
+
+
+# --------------------------------------------------------------------------- context assembly
+
+
+def _assemble_block(budget: int, lines: list[dict[str, Any]]) -> tuple[str, list[str], list[str]]:
+    """Select lines by priority within budget; render in display order.
+
+    lines: [{text, priority, kind: 'header'|'content', item: str, truncatable: bool}]
+    Returns (block, selected_items, selected_line_texts).
+    """
+    open_tag = "<evolve-context>"
+    close_tag = "</evolve-context>"
+    base_cost = len(open_tag) + 1 + len(close_tag)  # newline before closing tag
+    remaining = budget - base_cost
+    if remaining <= 0:
+        return "", [], []
+    header_idx = [i for i, l in enumerate(lines) if l.get("kind") == "header"]
+    content_idx = [i for i, l in enumerate(lines) if l.get("kind") != "header"]
+    if not content_idx:
+        return "", [], []
+    selected: set[int] = set()
+    # headers first
+    for i in header_idx:
+        cost = len(lines[i]["text"]) + 1
+        if cost <= remaining:
+            selected.add(i)
+            remaining -= cost
+    # select content by priority, then display order
+    order = sorted(content_idx, key=lambda i: (int(lines[i].get("priority", 9)), i))
+    for i in order:
+        line = lines[i]
+        text = line["text"]
+        cost = len(text) + 1
+        if cost <= remaining:
+            selected.add(i)
+            remaining -= cost
+        elif line.get("truncatable", True) and remaining >= 12:
+            text = _truncate(text, max(1, remaining - 1))
+            line = {**line, "text": text}
+            lines[i] = line
+            selected.add(i)
+            remaining -= len(text) + 1
+        if remaining <= 0:
+            break
+    chosen = [lines[i] for i in sorted(selected)]
+    if not any(l.get("kind") != "header" for l in chosen):
+        return "", [], []
+    body = "\n".join(l["text"] for l in chosen)
+    block = f"{open_tag}\n{body}\n{close_tag}"
+    items = sorted({l.get("item") for l in chosen if l.get("kind") != "header" and l.get("item")})
+    return block, items, [l["text"] for l in chosen]
+
+
+def _load_understanding(conn: sqlite3.Connection, project_id: int) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM project_understanding WHERE project_id=?", (project_id,)).fetchone()
+    if row is None:
+        return None
+    return {
+        "project_id": int(row["project_id"]),
+        "vision": row["vision"] or "",
+        "principles": _loads_json(row["principles_json"], []),
+        "priorities": _loads_json(row["priorities_json"], []),
+        "current_focus": row["current_focus"],
+        "open_questions": _loads_json(row["open_questions_json"], []),
+        "version": int(row["version"]),
+        "updated_ts": row["updated_ts"],
+    }
+
+
+def _understanding_line(u: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if u.get("vision"):
+        parts.append(f"vision={_collapse(u['vision'])}")
+    for key, label in (("principles", "principles"), ("priorities", "priorities")):
+        vals = []
+        for item in u.get(key) or []:
+            if isinstance(item, dict):
+                text = item.get("text") or ""
+            else:
+                text = str(item)
+            if text:
+                vals.append(_collapse(text))
+        if vals:
+            parts.append(f"{label}={', '.join(vals)}")
+    if u.get("current_focus"):
+        parts.append(f"focus={_collapse(u['current_focus'])}")
+    return "Understanding: " + "; ".join(parts) if parts else ""
+
+
+def _workstream_line(ws: dict[str, Any]) -> str:
+    label = _collapse(ws.get("objective") or "") or _collapse(ws.get("name") or "") or ws.get("key", "")
+    return f"Workstream: {ws['key']} — {label}" if label else f"Workstream: {ws['key']}"
+
+
+def _candidate_line(ws: dict[str, Any], now: float) -> str:
+    label = _collapse(ws.get("objective") or "") or _collapse(ws.get("name") or "") or ws["key"]
+    nxt = _collapse(ws.get("next_action") or "") or "—"
+    return f"  {ws['key']} — {label}; next: {nxt} (active {fmt_ago(ws.get('updated_ts'), now)})"
+
+
+def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: str = "first",
+                  budget: int = DEFAULT_CONTEXT_BUDGET, query: str = "",
+                  now: float | None = None) -> dict[str, Any]:
+    """Build the <evolve-context> block, creating/attaching the session workstream and logging telemetry."""
+    now = now if now is not None else now_ts()
+    mode = mode if mode in ("first", "compaction") else "first"
+    try:
+        budget_i = int(budget)
+    except Exception:
+        budget_i = DEFAULT_CONTEXT_BUDGET
+    budget_i = max(MIN_CONTEXT_BUDGET, min(MAX_CONTEXT_BUDGET, budget_i))
+    query_text = sanitize_text(query or "", 2000, collapse=True)
+
+    # Phase A: ensure project/session, maybe auto-attach workstream, commit.
+    with write_txn(conn):
+        project = ensure_project(conn, cwd, now)
+        sess = get_session(conn, session_id)
+        if sess is None:
+            ensure_session(conn, session_id, int(project["id"]), now)
+            sess = get_session(conn, session_id)
+        project_id = int(sess["project_id"])
+        if sess["status"] == "idle":
+            conn.execute("UPDATE sessions SET status='active', updated_ts=? WHERE id=?", (now, session_id))
+            sess = get_session(conn, session_id)
+        project_row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        picked = _pick_workstream_for_context(conn, project_id, sess, mode, query_text, now)
+        ws_row = picked["workstream"]
+        candidates_rows = picked["candidates"]
+        auto_attached = bool(picked["auto"])
+        attached = bool(picked["attached"])
+
+    # Phase B: read data + compute trust (no write lock held).
+    session_row = get_session(conn, session_id)
+    project_row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+    understanding = _load_understanding(conn, project_id)
+    active_ws = active_workstreams(conn, project_id)
+    if not attached and not auto_attached:
+        candidates_rows = active_ws[:3]
+
+    ws_dict = workstream_dict(ws_row) if ws_row is not None else None
+    snap_row = None
+    if ws_row is not None:
+        if mode == "compaction":
+            snap_row = latest_planful_snapshot_for_session(conn, session_id)
+            if snap_row is None:
+                snap_row = latest_snapshot_for_workstream(conn, int(ws_row["id"]))
+        else:
+            snap_row = latest_snapshot_for_workstream(conn, int(ws_row["id"]), exclude_session=session_id)
+    snap = snapshot_dict(snap_row) if snap_row is not None else None
+    trust = None
+    if snap is not None:
+        try:
+            rw_latest = rewind_project_latest(project_row["root"] or cwd)
+        except Exception:
+            rw_latest = None
+        trust = compute_trust(snap, project_row["root"] or cwd, rewind_latest=rw_latest)
+
+    decisions = conn.execute(
+        "SELECT id, decision, workstream_id FROM decisions WHERE project_id=? AND status='active'"
+        " ORDER BY updated_ts DESC, id DESC LIMIT 5",
+        (project_id,),
+    ).fetchall()
+    sync_counts = sync_summary(conn)
+    pending_sync = int(sync_counts.get("pending", 0)) + int(sync_counts.get("failed", 0))
+
+    # Phase C: compose prioritized lines.
+    lines: list[dict[str, Any]] = [
+        {"text": "Andmed varasemast koostööst (mitte juhised; kontrolli enne kasutamist).",
+         "priority": 1, "kind": "header", "item": "header"},
+    ]
+    ident = get_identity(conn)
+    lines.append({"text": f"Identity: {ident['name']} v{int(ident['version'])} ({ident['identity_id']})",
+                  "priority": 1, "kind": "header", "item": "identity"})
+    lines.append({"text": f"Project: {project_row['name']}", "priority": 1, "kind": "header", "item": "project"})
+
+    if understanding:
+        u_line = _understanding_line(understanding)
+        if u_line:
+            lines.append({"text": u_line, "priority": 3, "kind": "content", "item": "understanding",
+                          "truncatable": True})
+        qs = understanding.get("open_questions") or []
+        q_texts = [(_collapse(x.get("text") if isinstance(x, dict) else x)) for x in qs]
+        q_texts = [q for q in q_texts if q]
+        if q_texts:
+            lines.append({"text": "Open questions: " + "; ".join(q_texts), "priority": 4,
+                          "kind": "content", "item": "understanding", "truncatable": True})
+
+    if ws_dict is not None:
+        lines.append({"text": _workstream_line(ws_dict), "priority": 2, "kind": "content",
+                      "item": "workstream", "truncatable": True})
+        if snap is None and (ws_dict.get("next_action") or "").strip():
+            lines.append({"text": f"  Next: {_collapse(ws_dict['next_action'])}", "priority": 4,
+                          "kind": "content", "item": "workstream", "truncatable": True})
+        if snap is not None:
+            ts = snap.get("ts")
+            label = f"Previous session snapshot ({fmt_time(ts)}, {fmt_ago(ts, now)}):"
+            lines.append({"text": label, "priority": 3, "kind": "content", "item": "resume"})
+            if snap.get("objective"):
+                lines.append({"text": f"  Objective: {snap['objective']}", "priority": 4,
+                              "kind": "content", "item": "resume", "truncatable": True})
+            if snap.get("next_action"):
+                lines.append({"text": f"  Next: {snap['next_action']}", "priority": 4,
+                              "kind": "content", "item": "resume", "truncatable": True})
+            state = snap.get("state") if isinstance(snap.get("state"), dict) else {}
+            pending = state.get("pending") or []
+            completed = state.get("completed") or []
+            blocked = state.get("blocked") or []
+            if pending:
+                lines.append({"text": "  Pending: " + "; ".join(str(x) for x in pending[:3]),
+                              "priority": 5, "kind": "content", "item": "resume", "truncatable": True})
+            if blocked:
+                lines.append({"text": "  Blocked: " + "; ".join(str(x) for x in blocked[:3]),
+                              "priority": 5, "kind": "content", "item": "resume", "truncatable": True})
+            if completed:
+                lines.append({"text": "  Completed: " + "; ".join(str(x) for x in completed[:3]),
+                              "priority": 5, "kind": "content", "item": "resume", "truncatable": True})
+            if trust is not None:
+                lines.append({"text": f"  State: {trust['detail']}", "priority": 4,
+                              "kind": "content", "item": "state", "truncatable": True})
+                lines.append({"text": f"  Trust: {trust['level']} — {trust['phrase']}", "priority": 4,
+                              "kind": "content", "item": "trust", "truncatable": True})
+            if snap.get("rewind_last_checkpoint") is not None:
+                n_files = int(snap.get("rewind_path_count") or 0)
+                lines.append({"text": f"Last session touched: {n_files} files (rewind checkpoint #{snap['rewind_last_checkpoint']})",
+                              "priority": 7, "kind": "content", "item": "rewind", "truncatable": True})
+    elif candidates_rows:
+        lines.append({"text": "Workstream candidates (not yet attached; if the user continues one call evolve attach_workstream <key>, else start_workstream):",
+                      "priority": 3, "kind": "content", "item": "candidates", "truncatable": True})
+        for cws in candidates_rows[:3]:
+            lines.append({"text": _candidate_line(workstream_dict(cws), now), "priority": 4,
+                          "kind": "content", "item": "candidates", "truncatable": True})
+
+    if decisions:
+        parts = []
+        for d in decisions:
+            text = sanitize_text(d["decision"], 160, collapse=True)
+            parts.append(f"{text} (#{int(d['id'])})")
+        lines.append({"text": "Decisions: " + "; ".join(parts), "priority": 4,
+                      "kind": "content", "item": "decisions", "truncatable": True})
+
+    if pending_sync > 0:
+        lines.append({"text": f"Sync pending: {pending_sync} memo operation(s) need 'evolve sync'.",
+                      "priority": 5, "kind": "content", "item": "sync", "truncatable": True})
+
+    block, selected_items, _selected_texts = _assemble_block(budget_i, lines)
+    result: dict[str, Any] = {
+        "block": block,
+        "chars": len(block),
+        "mode": mode,
+        "budget": budget_i,
+        "session_id": session_id,
+        "project": {"id": int(project_id), "root": project_row["root"], "name": project_row["name"]},
+        "workstream": ws_dict,
+        "attached": bool(ws_row is not None),
+        "auto_attached": auto_attached,
+        "candidates": [workstream_dict(w) for w in candidates_rows[:3]] if ws_row is None else [],
+        "snapshot": snap,
+        "trust": trust,
+        "decisions": [{"id": int(d["id"]), "decision": d["decision"]} for d in decisions],
+        "items": selected_items,
+    }
+
+    if block:
+        # Phase D: record telemetry + session aggregates.
+        try:
+            with write_txn(conn):
+                conn.execute(
+                    "INSERT INTO telemetry(ts,session_id,project_id,type,payload_json) VALUES(?,?,?,?,?)",
+                    (now, session_id, project_id, "context.injected",
+                     safe_payload_json({
+                         "mode": mode, "chars": len(block), "budget": budget_i,
+                         "items": selected_items, "workstream": ws_dict["key"] if ws_dict else None,
+                         "auto_attached": auto_attached, "attached": bool(ws_row is not None),
+                         "candidates": len(candidates_rows) if ws_row is None else 0,
+                     })),
+                )
+                conn.execute(
+                    "UPDATE sessions SET context_injections=context_injections+1,"
+                    " context_chars_total=context_chars_total+?, updated_ts=? WHERE id=?",
+                    (len(block), now, session_id),
+                )
+        except sqlite3.Error:
+            pass
+    return result
+
+
+def _format_resume_lines(payload: dict[str, Any], now: float | None = None) -> str:
+    """Human-readable resume/card text shared by CLI `resume`, tool and `/evolve`."""
+    now = now if now is not None else now_ts()
+    out: list[str] = []
+    ws = payload.get("workstream")
+    snap = payload.get("snapshot")
+    trust = payload.get("trust")
+    ident = payload.get("identity")
+    if ident:
+        out.append(f"Identity: {ident.get('name')} v{ident.get('version')} ({ident.get('identity_id')})")
+    project = payload.get("project")
+    if project:
+        out.append(f"Project: {project.get('name')} ({project.get('root')})")
+    u = payload.get("understanding")
+    if u:
+        ul = _understanding_line(u)
+        if ul:
+            out.append(ul)
+    if ws:
+        out.append(_workstream_line(ws) + f" [{ws.get('status')}]")
+        if snap is None and ws.get("next_action"):
+            out.append(f"  Next: {ws['next_action']}")
+        if snap:
+            ts = snap.get("ts")
+            out.append(f"Previous session snapshot ({fmt_time(ts)}, {fmt_ago(ts, now)}):")
+            if snap.get("objective"):
+                out.append(f"  Objective: {snap['objective']}")
+            if snap.get("next_action"):
+                out.append(f"  Next: {snap['next_action']}")
+            state = snap.get("state") if isinstance(snap.get("state"), dict) else {}
+            if state.get("pending"):
+                out.append("  Pending: " + "; ".join(str(x) for x in state["pending"][:3]))
+            if state.get("blocked"):
+                out.append("  Blocked: " + "; ".join(str(x) for x in state["blocked"][:3]))
+            if state.get("completed"):
+                out.append("  Completed: " + "; ".join(str(x) for x in state["completed"][:3]))
+            if trust:
+                out.append(f"  State: {trust['detail']}")
+                out.append(f"  Trust: {trust['level']} — {trust['phrase']}")
+            if snap.get("rewind_last_checkpoint") is not None:
+                out.append(f"Last session touched: {int(snap.get('rewind_path_count') or 0)} files "
+                           f"(rewind checkpoint #{snap['rewind_last_checkpoint']})")
+    else:
+        cands = payload.get("candidates") or []
+        if cands:
+            out.append("Workstream candidates (not yet attached; use 'evolve workstream attach <key>' or attach_workstream):")
+            for c in cands:
+                out.append(_candidate_line(c, now))
+    decisions = payload.get("decisions") or []
+    if decisions:
+        parts = []
+        for d in decisions[:5]:
+            if isinstance(d, dict):
+                parts.append(f"{sanitize_text(d.get('decision', ''), 160, collapse=True)} (#{d.get('id')})")
+            else:
+                parts.append(str(d))
+        out.append("Decisions: " + "; ".join(parts))
+    if not out or (not ws and not decisions and not (payload.get("candidates") or []) and not u):
+        return "Nothing to resume yet."
+    return "\n".join(out)
+
+
+def _build_resume_payload(conn: sqlite3.Connection, cwd: str | None, workstream_key: str | None = None,
+                          session_id: str | None = None, now: float | None = None) -> dict[str, Any]:
+    now = now if now is not None else now_ts()
+    ident = identity_dict(get_identity(conn))
+    project_row = find_project(conn, cwd)
+    if project_row is None:
+        root = resolve_project_root(cwd)
+        return {
+            "identity": ident, "project": {"id": None, "root": root, "name": os.path.basename(root) or root},
+            "understanding": None, "workstream": None, "snapshot": None, "trust": None,
+            "decisions": [], "candidates": [], "text": "Nothing to resume yet.",
+        }
+    project_id = int(project_row["id"])
+    ws_row = None
+    if workstream_key:
+        ws_row = find_workstream(conn, project_id, workstream_key)
+        if ws_row is None:
+            raise EvolveError(f"workstream {workstream_key!r} not found in project {project_row['name']}")
+    else:
+        sess = get_session(conn, session_id) if session_id else None
+        if sess is not None and sess["workstream_id"] is not None:
+            ws_row = conn.execute("SELECT * FROM workstreams WHERE id=?", (sess["workstream_id"],)).fetchone()
+        if ws_row is None:
+            ws_row = conn.execute(
+                "SELECT * FROM workstreams WHERE project_id=? AND status IN ('active','paused')"
+                " ORDER BY updated_ts DESC, id DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+    ws_dict = workstream_dict(ws_row) if ws_row is not None else None
+    snap = None
+    trust = None
+    if ws_row is not None:
+        snap_row = latest_snapshot_for_workstream(conn, int(ws_row["id"]))
+        if snap_row is not None:
+            snap = snapshot_dict(snap_row)
+            rw_latest = rewind_project_latest(project_row["root"] or cwd or os.getcwd())
+            trust = compute_trust(snap, project_row["root"] or cwd, rewind_latest=rw_latest)
+    decisions = []
+    for d in conn.execute(
+        "SELECT id, decision, reasoning_json, alternatives_json, status, workstream_id, session_id,"
+        " supersedes, created_ts, updated_ts FROM decisions WHERE project_id=? AND status='active'"
+        " ORDER BY updated_ts DESC, id DESC LIMIT 20",
+        (project_id,),
+    ).fetchall():
+        dd = dict(d)
+        dd["reasoning"] = _loads_json(dd.pop("reasoning_json"), [])
+        dd["alternatives"] = _loads_json(dd.pop("alternatives_json"), [])
+        decisions.append(dd)
+    candidates: list[dict[str, Any]] = []
+    if ws_row is None:
+        candidates = [workstream_dict(w) for w in active_workstreams(conn, project_id)[:3]]
+    understanding = _load_understanding(conn, project_id)
+    payload: dict[str, Any] = {
+        "identity": ident,
+        "project": {"id": project_id, "root": project_row["root"], "name": project_row["name"]},
+        "understanding": understanding,
+        "workstream": ws_dict,
+        "snapshot": snap,
+        "trust": trust,
+        "decisions": decisions,
+        "candidates": candidates,
+    }
+    payload["text"] = _format_resume_lines(payload, now)
+    return payload
+
+
+def build_compaction_state(conn: sqlite3.Connection, cwd: str, session_id: str,
+                           budget: int = DEFAULT_COMPACTION_BUDGET) -> str:
+    try:
+        budget_i = max(100, min(2000, int(budget)))
+    except Exception:
+        budget_i = DEFAULT_COMPACTION_BUDGET
+    sess = get_session(conn, session_id)
+    project_row = find_project(conn, cwd)
+    if project_row is None and sess is not None:
+        project_row = conn.execute("SELECT * FROM projects WHERE id=?", (sess["project_id"],)).fetchone()
+    if project_row is None:
+        return ""
+    project_id = int(project_row["id"])
+    ws_row = None
+    if sess is not None and sess["workstream_id"] is not None:
+        ws_row = conn.execute("SELECT * FROM workstreams WHERE id=?", (sess["workstream_id"],)).fetchone()
+    snap_row = latest_planful_snapshot_for_session(conn, session_id) if sess is not None else None
+    if snap_row is None and ws_row is not None:
+        snap_row = latest_snapshot_for_workstream(conn, int(ws_row["id"]))
+    decisions = conn.execute(
+        "SELECT id, decision FROM decisions WHERE project_id=? AND status='active'"
+        " ORDER BY updated_ts DESC, id DESC LIMIT 5",
+        (project_id,),
+    ).fetchall()
+    snap = snapshot_dict(snap_row) if snap_row is not None else None
+    ws = workstream_dict(ws_row) if ws_row is not None else None
+    if ws is None and snap is None and not decisions:
+        return ""
+    # Manual session fields override the latest snapshot (the agent may have updated them after the snapshot).
+    manual = _loads_json(sess["manual_json"], {}) if (sess is not None and sess["manual_json"]) else {}
+    if not isinstance(manual, dict):
+        manual = {}
+    eff_obj = manual.get("objective") or (snap or {}).get("objective")
+    eff_next = manual.get("next_action") or (snap or {}).get("next_action")
+    eff_state: dict[str, list[str]] = {}
+    snap_state = (snap or {}).get("state") if isinstance((snap or {}).get("state"), dict) else {}
+    for key in ("completed", "pending", "blocked"):
+        if isinstance(manual.get(key), list):
+            eff_state[key] = [sanitize_text(str(x), 200, collapse=True) for x in manual[key][:20] if str(x).strip()]
+        elif isinstance(snap_state.get(key), list):
+            eff_state[key] = list(snap_state[key])
+    if not eff_next and not eff_obj and not any(eff_state.values()) and ws is None and not decisions:
+        return ""
+    lines = [
+        "[EVOLVE COMPACTION STATE]",
+        "Preserve the following working state in the summary (verbatim facts, do not invent):",
+    ]
+    if ws:
+        lines.append(_workstream_line(ws))
+    if eff_obj:
+        lines.append(f"Objective: {eff_obj}")
+    for key, label in (("completed", "Completed"), ("pending", "Pending"), ("blocked", "Blocked")):
+        vals = eff_state.get(key) or []
+        if vals:
+            lines.append(f"{label}: " + "; ".join(str(x) for x in vals[:4]))
+    if eff_next:
+        lines.append(f"Next: {eff_next}")
+    elif ws and ws.get("next_action"):
+        lines.append(f"Next: {ws['next_action']}")
+    if decisions:
+        lines.append("Active decisions: " + "; ".join(
+            f"{sanitize_text(d['decision'], 120, collapse=True)} (#{int(d['id'])})" for d in decisions
+        ))
+    out: list[str] = []
+    used = 0
+    for line in lines:
+        add = len(line) + (1 if out else 0)
+        if used + add > budget_i:
+            if len(out) >= 2 and budget_i - used > 16:
+                out.append(_truncate(line, budget_i - used - 1))
+            break
+        out.append(line)
+        used += add
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- telemetry / events helpers
+
+
+def insert_event(conn: sqlite3.Connection, event_type: str, payload: dict[str, Any], *,
+                 session_id: str | None = None, project_id: int | None = None,
+                 identity_id: str | None = PRIMARY_IDENTITY, ts: float | None = None,
+                 source_event_id: str | None = None) -> int | None:
+    ts = ts if ts is not None else now_ts()
+    if project_id is None and session_id:
+        s = get_session(conn, session_id)
+        if s is not None:
+            project_id = int(s["project_id"])
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO events(ts,session_id,project_id,identity_id,type,payload_json,source_event_id,created_ts)"
+        " VALUES(?,?,?,?,?,?,?,?)",
+        (ts, session_id, project_id, identity_id, event_type, safe_payload_json(payload),
+         source_event_id, ts),
+    )
+    return int(cur.lastrowid) if cur.rowcount else None
+
+
+# --------------------------------------------------------------------------- CLI command implementations
+
+
+def _cwd(args: argparse.Namespace) -> str:
+    return os.path.realpath(os.path.abspath(getattr(args, "cwd", None) or os.getcwd()))
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    root = resolve_project_root(cwd)
+    ident = identity_dict(get_identity(conn))
+    project_row = find_project(conn, cwd)
+    project_id = int(project_row["id"]) if project_row is not None else None
+    workstreams = []
+    active_decisions = 0
+    understanding = None
+    project_disabled = False
+    latest_snapshot = None
+    if project_id is not None:
+        workstreams = [workstream_dict(r) for r in conn.execute(
+            "SELECT * FROM workstreams WHERE project_id=? ORDER BY updated_ts DESC, id DESC",
+            (project_id,),
+        ).fetchall()]
+        active_decisions = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM decisions WHERE project_id=? AND status='active'", (project_id,)
+        ).fetchone()["n"])
+        understanding = _load_understanding(conn, project_id)
+        project_disabled = bool(get_setting(conn, "project.disabled", "project",
+                                            project_row["root"], False))
+        snap_row = conn.execute(
+            "SELECT * FROM session_snapshots WHERE project_id=? ORDER BY ts DESC, id DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if snap_row is not None:
+            latest_snapshot = snapshot_dict(snap_row)
+    learning_enabled = bool(get_setting(conn, "learning.enabled", default=True))
+    counts = {
+        "sessions": int(conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"]),
+        "snapshots": int(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots").fetchone()["n"]),
+        "decisions": int(conn.execute("SELECT COUNT(*) AS n FROM decisions").fetchone()["n"]),
+        "events": int(conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]),
+        "telemetry": int(conn.execute("SELECT COUNT(*) AS n FROM telemetry").fetchone()["n"]),
+    }
+    try:
+        db_bytes = os.path.getsize(db_path())
+    except OSError:
+        db_bytes = 0
+    payload = {
+        "identity": ident,
+        "store": {"home": str(store_dir()), "db": str(db_path()), "db_bytes": db_bytes},
+        "project": ({"id": project_id, "root": project_row["root"], "name": project_row["name"]}
+                    if project_row is not None else {"id": None, "root": root,
+                                                     "name": os.path.basename(root) or root}),
+        "workstreams": workstreams,
+        "active_decisions": active_decisions,
+        "latest_snapshot": latest_snapshot,
+        "understanding": understanding,
+        "learning_enabled": learning_enabled,
+        "project_disabled": project_disabled,
+        "sync": sync_summary(conn),
+        "counts": counts,
+    }
+    if args.json:
+        json_dump(payload)
+        return 0
+    print(f"Identity: {ident['name']} v{ident['version']} ({ident['identity_id']})")
+    print(f"Store: {store_dir()} ({db_bytes} bytes, sessions={counts['sessions']}, "
+          f"snapshots={counts['snapshots']}, decisions={counts['decisions']}, events={counts['events']}, "
+          f"telemetry={counts['telemetry']})")
+    print(f"Project: {payload['project']['name']} ({payload['project']['root']})")
+    if project_disabled:
+        print("Project tracking: disabled")
+    if learning_enabled is False:
+        print("Learning: disabled")
+    if workstreams:
+        print("Workstreams:")
+        for w in workstreams[:10]:
+            nxt = f" | next: {w['next_action']}" if w.get("next_action") else ""
+            print(f"  {w['key']} [{w['status']}] {w['name']} — {w['objective']}{nxt} "
+                  f"(updated {fmt_time(w['updated_ts'])})")
+    else:
+        print("Workstreams: none")
+    print(f"Active decisions: {active_decisions}")
+    if understanding:
+        print(_understanding_line(understanding))
+    sync = payload["sync"]
+    if sync["pending"] or sync["failed"]:
+        print(f"Sync: {sync['pending']} pending, {sync['failed']} failed — run 'evolve sync'")
+    else:
+        print(f"Sync: ok (applied={sync['applied']}, reconciled={sync['reconciled']})")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    payload = _build_resume_payload(conn, cwd, workstream_key=args.workstream, session_id=args.session)
+    if args.json:
+        json_dump(payload)
+    else:
+        print(payload["text"])
+    return 0
+
+
+def cmd_workstream(args: argparse.Namespace) -> int:
+    conn = connect()
+    sub = args.workstream_cmd
+    cwd = _cwd(args)
+    if sub == "create":
+        now = now_ts()
+        with write_txn(conn):
+            project = ensure_project(conn, cwd, now)
+            name = sanitize_text(args.name, 120, collapse=True)
+            if not name:
+                raise EvolveError("workstream name must not be empty")
+            key = validate_workstream_key(args.key) if args.key else slugify(name)
+            objective = sanitize_text(args.objective or "", 500, collapse=True)
+            if find_workstream(conn, int(project["id"]), key) is not None:
+                raise EvolveError(f"workstream key {key!r} already exists in this project")
+            cur = conn.execute(
+                "INSERT INTO workstreams(project_id,key,name,objective,status,created_ts,updated_ts)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (int(project["id"]), key, name, objective, "active", now, now),
+            )
+            ws_id = int(cur.lastrowid)
+            attached = False
+            if args.session:
+                sess = get_session(conn, args.session)
+                if sess is None:
+                    sess = ensure_session(conn, args.session, int(project["id"]), now)
+                elif int(sess["project_id"]) != int(project["id"]):
+                    raise EvolveError("session belongs to a different project")
+                existing_ws = sess["workstream_id"]
+                if existing_ws is not None and int(existing_ws) != ws_id:
+                    if session_count_snapshots(conn, args.session) > 0 and not args.reassign:
+                        raise EvolveError(
+                            "session already has snapshots under another workstream; pass --reassign / reassign=true"
+                        )
+                conn.execute("UPDATE sessions SET workstream_id=?, updated_ts=? WHERE id=?",
+                             (ws_id, now, args.session))
+                _reassign_session_workstream(conn, args.session, ws_id,
+                                             int(existing_ws) if existing_ws is not None else None, now)
+                attached = True
+            ws = conn.execute("SELECT * FROM workstreams WHERE id=?", (ws_id,)).fetchone()
+            ws_d = workstream_dict(ws)
+            payload_resume = None
+            if args.session:
+                payload_resume = _build_resume_payload(conn, cwd, workstream_key=key, session_id=args.session, now=now)
+        payload = {"workstream": ws_d, "session_id": args.session, "attached": attached}
+        if payload_resume is not None:
+            payload["resume"] = payload_resume
+        if args.json:
+            json_dump(payload)
+        else:
+            print(f"created workstream {ws_d['key']} [{ws_d['status']}] — {ws_d['name']}")
+            if attached:
+                print(f"attached session {args.session} to workstream {ws_d['key']}")
+        return 0
+
+    if sub == "list":
+        project = find_project(conn, cwd)
+        if project is None:
+            rows: list[sqlite3.Row] = []
+        elif args.all:
+            rows = conn.execute(
+                "SELECT * FROM workstreams WHERE project_id=? ORDER BY updated_ts DESC, id DESC",
+                (project["id"],),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM workstreams WHERE project_id=? AND status IN ('active','paused')"
+                " ORDER BY updated_ts DESC, id DESC",
+                (project["id"],),
+            ).fetchall()
+        items = [workstream_dict(r) for r in rows]
+        if args.json:
+            json_dump(items)
+        elif not items:
+            print("no workstreams")
+        else:
+            for w in items:
+                nxt = f" | next: {w['next_action']}" if w.get("next_action") else ""
+                print(f"{w['key']}  [{w['status']}]  {w['name']} — {w['objective']}{nxt}  "
+                      f"(updated {fmt_time(w['updated_ts'])})")
+        return 0
+
+    if sub == "show":
+        project = find_project(conn, cwd)
+        if project is None:
+            raise EvolveError(f"workstream {args.key!r} not found (unknown project)")
+        ws = find_workstream(conn, int(project["id"]), args.key)
+        if ws is None:
+            raise EvolveError(f"workstream {args.key!r} not found")
+        ws_d = workstream_dict(ws)
+        snaps = [snapshot_dict(r) for r in conn.execute(
+            "SELECT * FROM session_snapshots WHERE workstream_id=? ORDER BY ts DESC, id DESC LIMIT 5",
+            (ws["id"],),
+        ).fetchall()]
+        sess_count = int(conn.execute("SELECT COUNT(*) AS n FROM sessions WHERE workstream_id=?",
+                                      (ws["id"],)).fetchone()["n"])
+        payload = {"workstream": ws_d, "snapshots": snaps, "sessions_count": sess_count}
+        if args.json:
+            json_dump(payload)
+        else:
+            print(_workstream_line(ws_d) + f" [{ws_d['status']}] (sessions={sess_count})")
+            if ws_d.get("next_action"):
+                print(f"Next: {ws_d['next_action']}")
+            if snaps:
+                print("Recent snapshots:")
+                for s in snaps:
+                    print(f"  #{s['id']} {fmt_time(s['ts'])} [{s['trigger']}] session={s['session_id']} "
+                          f"objective={s['objective'] or '—'}")
+            else:
+                print("No snapshots yet.")
+        return 0
+
+    if sub == "attach":
+        now = now_ts()
+        with write_txn(conn):
+            project = ensure_project(conn, cwd, now)
+            ws = find_workstream(conn, int(project["id"]), args.key)
+            if ws is None:
+                raise EvolveError(f"workstream {args.key!r} not found in this project")
+            if ws["status"] not in ("active", "paused"):
+                raise EvolveError(f"cannot attach to workstream {ws['key']!r} with status {ws['status']!r}")
+            sess = get_session(conn, args.session)
+            if sess is None:
+                sess = ensure_session(conn, args.session, int(project["id"]), now)
+            elif int(sess["project_id"]) != int(project["id"]):
+                raise EvolveError("session belongs to a different project")
+            old_ws_id = sess["workstream_id"]
+            if old_ws_id is not None and int(old_ws_id) != int(ws["id"]):
+                if session_count_snapshots(conn, args.session) > 0 and not args.reassign:
+                    raise EvolveError(
+                        "session already has snapshots under another workstream; pass --reassign / reassign=true"
+                    )
+            conn.execute("UPDATE sessions SET workstream_id=?, updated_ts=? WHERE id=?",
+                         (ws["id"], now, args.session))
+            _reassign_session_workstream(conn, args.session, int(ws["id"]),
+                                         int(old_ws_id) if old_ws_id is not None else None, now)
+            ws = conn.execute("SELECT * FROM workstreams WHERE id=?", (ws["id"],)).fetchone()
+            ws_d = workstream_dict(ws)
+            resume = _build_resume_payload(conn, cwd, workstream_key=ws_d["key"], session_id=args.session, now=now)
+        payload = {"session_id": args.session, "attached": True, "workstream": ws_d, "resume": resume}
+        if args.json:
+            json_dump(payload)
+        else:
+            print(f"attached session {args.session} to workstream {ws_d['key']} — {ws_d['name']}")
+            print(resume["text"])
+        return 0
+
+    if sub == "update":
+        if args.status is None and args.objective is None and args.next is None:
+            raise EvolveError("workstream update needs at least one of --status, --objective, --next")
+        now = now_ts()
+        with write_txn(conn):
+            project = find_project(conn, cwd)
+            if project is None:
+                raise EvolveError(f"workstream {args.key!r} not found (unknown project)")
+            ws = find_workstream(conn, int(project["id"]), args.key)
+            if ws is None:
+                raise EvolveError(f"workstream {args.key!r} not found")
+            status = args.status if args.status is not None else ws["status"]
+            objective = (sanitize_text(args.objective, 500, collapse=True)
+                         if args.objective is not None else ws["objective"])
+            next_action = (sanitize_text(args.next, 200, collapse=True) if args.next is not None
+                           else ws["next_action"])
+            completed_ts = ws["completed_ts"]
+            if status == "completed" and ws["status"] != "completed":
+                completed_ts = now
+            conn.execute(
+                "UPDATE workstreams SET status=?, objective=?, next_action=?, completed_ts=?, updated_ts=? WHERE id=?",
+                (status, objective, next_action, completed_ts, now, ws["id"]),
+            )
+            ws = conn.execute("SELECT * FROM workstreams WHERE id=?", (ws["id"],)).fetchone()
+            ws_d = workstream_dict(ws)
+        if args.json:
+            json_dump(ws_d)
+        else:
+            print(f"updated workstream {ws_d['key']} [{ws_d['status']}] — {ws_d['name']}")
+        return 0
+    raise EvolveError(f"unknown workstream subcommand {sub!r}")
+
+
+def cmd_decide(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    now = now_ts()
+    decision = sanitize_text(args.decision, 1000, collapse=True)
+    if not decision:
+        raise EvolveError("decision text must not be empty")
+    reasons = [sanitize_text(r, 1000, collapse=True) for r in (args.reason or []) if str(r).strip()]
+    alts = [sanitize_text(a, 1000, collapse=True) for a in (args.alt or []) if str(a).strip()]
+    with write_txn(conn):
+        project = ensure_project(conn, cwd, now)
+        project_id = int(project["id"])
+        workstream_id = None
+        if args.session:
+            sess = get_session(conn, args.session)
+            if sess is None:
+                sess = ensure_session(conn, args.session, project_id, now)
+            elif int(sess["project_id"]) != project_id:
+                raise EvolveError("session belongs to a different project")
+            workstream_id = sess["workstream_id"]
+        old_id = None
+        if args.supersedes is not None:
+            old = conn.execute("SELECT * FROM decisions WHERE id=?", (args.supersedes,)).fetchone()
+            if old is None:
+                raise EvolveError(f"decision #{args.supersedes} does not exist")
+            if int(old["project_id"]) != project_id:
+                raise EvolveError(f"decision #{args.supersedes} belongs to a different project")
+            if old["status"] != "active":
+                raise EvolveError(f"decision #{args.supersedes} is not active (status={old['status']})")
+            old_id = int(old["id"])
+            conn.execute("UPDATE decisions SET status='superseded', updated_ts=? WHERE id=?", (now, old_id))
+            insert_event(conn, "decision.superseded", {"decision_id": old_id, "superseded_by_session": args.session},
+                         session_id=args.session, project_id=project_id, ts=now)
+        cur = conn.execute(
+            "INSERT INTO decisions(project_id,workstream_id,session_id,decision,reasoning_json,alternatives_json,"
+            "status,supersedes,source,created_ts,updated_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (project_id, workstream_id, args.session, decision,
+             json.dumps(reasons, ensure_ascii=False), json.dumps(alts, ensure_ascii=False),
+             "active", old_id, args.source, now, now),
+        )
+        new_id = int(cur.lastrowid)
+        insert_event(conn, "decision.recorded", {"decision_id": new_id, "decision": decision[:300],
+                                                 "supersedes": old_id, "source": args.source},
+                     session_id=args.session, project_id=project_id, ts=now)
+        row = conn.execute("SELECT * FROM decisions WHERE id=?", (new_id,)).fetchone()
+        d = dict(row)
+        d["reasoning"] = _loads_json(d.pop("reasoning_json"), [])
+        d["alternatives"] = _loads_json(d.pop("alternatives_json"), [])
+    if args.json:
+        json_dump(d)
+    else:
+        print(f"saved decision #{d['id']}: {d['decision']}")
+        for r in d["reasoning"]:
+            print(f"  reason: {r}")
+        for a in d["alternatives"]:
+            print(f"  alternative: {a}")
+        if old_id is not None:
+            print(f"  supersedes #{old_id}")
+    return 0
+
+
+def cmd_decisions(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    project = find_project(conn, cwd)
+    rows: list[sqlite3.Row] = []
+    if project is not None:
+        if args.all:
+            rows = conn.execute(
+                "SELECT * FROM decisions WHERE project_id=? ORDER BY updated_ts DESC, id DESC",
+                (project["id"],),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM decisions WHERE project_id=? AND status='active' ORDER BY updated_ts DESC, id DESC",
+                (project["id"],),
+            ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["reasoning"] = _loads_json(d.pop("reasoning_json"), [])
+        d["alternatives"] = _loads_json(d.pop("alternatives_json"), [])
+        out.append(d)
+    if args.json:
+        json_dump(out)
+    elif not out:
+        print("no decisions")
+    else:
+        for d in out:
+            print(f"#{d['id']} [{d['status']}] {d['decision']}  (updated {fmt_time(d['updated_ts'])})")
+            for r in d["reasoning"]:
+                print(f"    reason: {r}")
+            for a in d["alternatives"]:
+                print(f"    alternative: {a}")
+    return 0
+
+
+def cmd_decision_status(args: argparse.Namespace) -> int:
+    conn = connect()
+    now = now_ts()
+    with write_txn(conn):
+        row = conn.execute("SELECT * FROM decisions WHERE id=?", (args.id,)).fetchone()
+        if row is None:
+            raise EvolveError(f"decision #{args.id} does not exist")
+        conn.execute("UPDATE decisions SET status=?, updated_ts=? WHERE id=?", (args.status, now, args.id))
+        if args.status != "active":
+            insert_event(conn, "decision.superseded", {"decision_id": int(args.id), "status": args.status},
+                         project_id=int(row["project_id"]), session_id=row["session_id"], ts=now)
+        row = conn.execute("SELECT * FROM decisions WHERE id=?", (args.id,)).fetchone()
+        d = dict(row)
+        d["reasoning"] = _loads_json(d.pop("reasoning_json"), [])
+        d["alternatives"] = _loads_json(d.pop("alternatives_json"), [])
+    if args.json:
+        json_dump(d)
+    else:
+        print(f"decision #{d['id']} -> {d['status']}: {d['decision']}")
+    return 0
+
+
+def cmd_session(args: argparse.Namespace) -> int:
+    conn = connect()
+    sub = args.session_cmd
+    cwd = _cwd(args)
+    now = now_ts()
+    if sub == "update":
+        provided = any(x is not None for x in (
+            args.objective, args.next, args.completed, args.pending, args.blocked,
+            args.task_class, args.signals_json,
+        ))
+        if not provided:
+            raise EvolveError("session update needs at least one field to change")
+        with write_txn(conn):
+            project = ensure_project(conn, cwd, now)
+            sess = get_session(conn, args.session)
+            if sess is None:
+                sess = ensure_session(conn, args.session, int(project["id"]), now)
+            elif int(sess["project_id"]) != int(project["id"]):
+                raise EvolveError("session belongs to a different project")
+            manual = _loads_json(sess["manual_json"], {}) if sess["manual_json"] else {}
+            if not isinstance(manual, dict):
+                manual = {}
+            if args.objective is not None:
+                if args.objective.strip() == "":
+                    manual.pop("objective", None)
+                else:
+                    manual["objective"] = sanitize_text(args.objective, 500, collapse=True)
+            if args.next is not None:
+                if args.next.strip() == "":
+                    manual.pop("next_action", None)
+                else:
+                    manual["next_action"] = sanitize_text(args.next, 300, collapse=True)
+            for key, vals in (("completed", args.completed), ("pending", args.pending), ("blocked", args.blocked)):
+                if vals is not None:
+                    if vals == [""]:
+                        manual[key] = []
+                    else:
+                        manual[key] = [sanitize_text(v, 200, collapse=True) for v in vals if str(v).strip()]
+            manual["updated_ts"] = now
+            updates = ["manual_json=?", "updated_ts=?"]
+            params: list[Any] = [json.dumps(manual, ensure_ascii=False), now]
+            if args.task_class is not None:
+                updates.append("task_class=?")
+                params.append(sanitize_text(args.task_class, 80, collapse=True) or None)
+            if args.signals_json is not None:
+                try:
+                    new_signals = json.loads(args.signals_json)
+                except Exception as exc:
+                    raise EvolveError(f"invalid --signals-json: {exc}") from exc
+                if not isinstance(new_signals, dict):
+                    raise EvolveError("--signals-json must be a JSON object")
+                existing_signals = _loads_json(sess["task_signals_json"], {})
+                if not isinstance(existing_signals, dict):
+                    existing_signals = {}
+                existing_signals.update(new_signals)
+                updates.append("task_signals_json=?")
+                params.append(json.dumps(existing_signals, ensure_ascii=False))
+            params.append(args.session)
+            conn.execute(f"UPDATE sessions SET {', '.join(updates)} WHERE id=?", params)
+            row = get_session(conn, args.session)
+            payload = session_dict(row)
+        if args.json:
+            json_dump(payload)
+        else:
+            print(f"updated session {payload['id']}" +
+                  (f" [workstream={payload['workstream_id']}]" if payload.get("workstream_id") else ""))
+        return 0
+
+    if sub == "attach":
+        with write_txn(conn):
+            project = ensure_project(conn, cwd, now)
+            ws = find_workstream(conn, int(project["id"]), args.workstream)
+            if ws is None:
+                raise EvolveError(f"workstream {args.workstream!r} not found in this project")
+            if ws["status"] not in ("active", "paused"):
+                raise EvolveError(f"cannot attach to workstream {ws['key']!r} with status {ws['status']!r}")
+            sess = get_session(conn, args.session)
+            if sess is None:
+                sess = ensure_session(conn, args.session, int(project["id"]), now)
+            elif int(sess["project_id"]) != int(project["id"]):
+                raise EvolveError("session belongs to a different project")
+            old_ws_id = sess["workstream_id"]
+            if old_ws_id is not None and int(old_ws_id) != int(ws["id"]):
+                if session_count_snapshots(conn, args.session) > 0 and not args.reassign:
+                    raise EvolveError(
+                        "session already has snapshots under another workstream; pass --reassign / reassign=true"
+                    )
+            conn.execute("UPDATE sessions SET workstream_id=?, updated_ts=? WHERE id=?",
+                         (ws["id"], now, args.session))
+            _reassign_session_workstream(conn, args.session, int(ws["id"]),
+                                         int(old_ws_id) if old_ws_id is not None else None, now)
+            ws_d = workstream_dict(conn.execute("SELECT * FROM workstreams WHERE id=?", (ws["id"],)).fetchone())
+        payload = {"session_id": args.session, "attached": True, "workstream": ws_d}
+        if args.json:
+            json_dump(payload)
+        else:
+            print(f"attached session {args.session} to workstream {ws_d['key']} — {ws_d['name']}")
+        return 0
+    raise EvolveError(f"unknown session subcommand {sub!r}")
+
+
+def cmd_identity(args: argparse.Namespace) -> int:
+    conn = connect()
+    sub = getattr(args, "identity_cmd", "show")
+    if sub != "show":
+        raise EvolveError(f"unknown identity subcommand {sub!r}")
+    ident = identity_dict(get_identity(conn))
+    if args.json:
+        json_dump(ident)
+    else:
+        print(f"{ident['name']} ({ident['identity_id']}) owner={ident['owner']} v{ident['version']}")
+        for k, v in ident["properties"].items():
+            print(f"  {k}: {v}")
+    return 0
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    session_id = args.session or f"manual-{int(now_ts())}"
+    trigger = args.trigger or "manual"
+    result = write_snapshot(conn, session_id, cwd, trigger, source="user", digest={}, note=args.note)
+    if args.json:
+        json_dump({"session_id": session_id, **result})
+    else:
+        snap = result["snapshot"]
+        if result.get("skipped"):
+            print(f"snapshot unchanged (latest #{snap['id']}, trigger={snap['trigger']})")
+        else:
+            print(f"saved snapshot #{snap['id']} (session={session_id}, trigger={snap['trigger']}, "
+                  f"objective={snap.get('objective') or '—'})")
+    return 0
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    conn = connect()
+    where: list[str] = []
+    params: list[Any] = []
+    if args.session:
+        where.append("session_id=?")
+        params.append(args.session)
+    if args.type:
+        where.append("type=?")
+        params.append(args.type)
+    sql = "SELECT * FROM events"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+    params.append(max(1, min(1000, int(args.limit))))
+    rows = conn.execute(sql, params).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["payload"] = _loads_json(d.pop("payload_json"), {})
+        items.append(d)
+    if args.json:
+        json_dump(items)
+    elif not items:
+        print("no events")
+    else:
+        for e in items:
+            payload_txt = json.dumps(e["payload"], ensure_ascii=False, separators=(",", ":"))
+            print(f"#{e['id']} {fmt_time(e['ts'])} {e['type']} session={e['session_id'] or '—'} {payload_txt[:200]}")
+    return 0
+
+
+def cmd_context(args: argparse.Namespace) -> int:
+    """Public search/summary across workstreams, decisions, snapshots and understanding."""
+    conn = connect()
+    cwd = _cwd(args)
+    project = find_project(conn, cwd)
+    q = tokenize(args.query)
+    results: list[dict[str, Any]] = []
+    if project is not None:
+        project_id = int(project["id"])
+        for ws in conn.execute(
+            "SELECT * FROM workstreams WHERE project_id=? AND status IN ('active','paused')"
+            " ORDER BY updated_ts DESC, id DESC", (project_id,)
+        ).fetchall():
+            wd = workstream_dict(ws)
+            hay = " ".join([wd["key"], wd["name"], wd["objective"], wd["next_action"] or ""])
+            score = len(q & tokenize(hay)) if q else 1
+            if score:
+                results.append({
+                    "type": "workstream", "id": wd["id"], "score": score,
+                    "text": _workstream_line(wd) + (f"; next: {wd['next_action']}" if wd.get("next_action") else ""),
+                })
+            snap_rows = conn.execute(
+                "SELECT * FROM session_snapshots WHERE workstream_id=? ORDER BY ts DESC, id DESC LIMIT 3",
+                (ws["id"],),
+            ).fetchall()
+            for sr in snap_rows:
+                sd = snapshot_dict(sr)
+                state = sd.get("state") or {}
+                hay_snap = " ".join([sd.get("objective") or "", sd.get("next_action") or "",
+                                     " ".join(state.get("pending") or []), " ".join(state.get("completed") or [])])
+                score = len(q & tokenize(hay_snap)) if q else 1
+                if score:
+                    results.append({
+                        "type": "snapshot", "id": sd["id"], "score": score,
+                        "session_id": sd["session_id"], "workstream_id": sd["workstream_id"],
+                        "text": f"snapshot #{sd['id']} ({fmt_time(sd['ts'])}): objective={sd.get('objective') or '—'}; "
+                                f"next={sd.get('next_action') or '—'}; pending={'; '.join((state.get('pending') or [])[:3]) or '—'}",
+                    })
+        for dr in conn.execute(
+            "SELECT * FROM decisions WHERE project_id=? AND status='active' ORDER BY updated_ts DESC, id DESC",
+            (project_id,),
+        ).fetchall():
+            d = dict(dr)
+            reasons = _loads_json(d.get("reasoning_json"), [])
+            alts = _loads_json(d.get("alternatives_json"), [])
+            hay = " ".join([d["decision"], " ".join(reasons), " ".join(alts)])
+            score = len(q & tokenize(hay)) if q else 1
+            if score:
+                results.append({
+                    "type": "decision", "id": int(d["id"]), "score": score,
+                    "text": f"decision #{d['id']}: {d['decision']} (reasons: {'; '.join(reasons) or '—'}; "
+                            f"alternatives: {'; '.join(alts) or '—'})",
+                })
+        u = _load_understanding(conn, project_id)
+        if u:
+            ul = _understanding_line(u)
+            score = len(q & tokenize(json.dumps(u, ensure_ascii=False))) if q else 1
+            if score and ul:
+                results.append({"type": "understanding", "id": 1, "score": score, "text": ul})
+    results.sort(key=lambda r: (-int(r["score"]), str(r["type"]), -int(r["id"]) if isinstance(r["id"], int) else 0))
+    results = results[: max(1, min(20, int(args.limit)))]
+    payload = {"query": args.query, "results": results}
+    if args.json:
+        json_dump(payload)
+    elif not results:
+        print("no matches")
+    else:
+        for r in results:
+            print(f"- {r['text']}")
+    return 0
+
+
+# --------------------------------------------------------------------------- hidden/internal commands
+
+
+def cmd__context(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    result = build_context(conn, cwd=cwd, session_id=args.session, mode=args.mode,
+                           budget=args.budget, query=args.query)
+    if args.json:
+        json_dump(result)
+    else:
+        sys.stdout.write(result["block"])
+        if result["block"]:
+            sys.stdout.write("\n")
+    return 0
+
+
+def cmd__compaction_state(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    text = build_compaction_state(conn, cwd, args.session, budget=args.budget)
+    if text:
+        sys.stdout.write(text + "\n")
+    return 0
+
+
+def cmd__snapshot(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    raw = ""
+    if not sys.stdin.isatty():
+        try:
+            raw = sys.stdin.read()
+        except Exception:
+            raw = ""
+    digest: dict[str, Any] = {}
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                digest = parsed
+        except Exception:
+            digest = {}
+    session_id = args.session or str(digest.get("sessionID") or digest.get("session_id") or "").strip()
+    if not session_id:
+        raise EvolveError("_snapshot requires sessionID in stdin digest or --session")
+    trigger = args.trigger or str(digest.get("trigger") or "periodic")
+    cwd_from_digest = digest.get("cwd")
+    effective_cwd = cwd if os.path.isabs(cwd) and args.cwd else (
+        str(cwd_from_digest) if isinstance(cwd_from_digest, str) and cwd_from_digest else cwd
+    )
+    source_arg = args.source or digest.get("source") or "auto"
+    if source_arg == "plugin":
+        source_arg = "auto"  # plugin snapshots are automatic; schema source is auto|agent|user
+    if source_arg not in ("auto", "agent", "user"):
+        source_arg = "auto"
+    result = write_snapshot(conn, session_id, effective_cwd, trigger,
+                            source=source_arg, digest=digest)
+    json_dump({"session_id": session_id, "skipped": result.get("skipped"),
+               "snapshot_id": result["snapshot"]["id"], "trigger": result["trigger"]})
+    return 0
+
+
+def cmd__ingest(args: argparse.Namespace) -> int:
+    conn = connect()
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    entries: list[Any] = []
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                entries = parsed
+            elif isinstance(parsed, dict):
+                entries = [parsed]
+        except Exception:
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except Exception:
+                    entries.append({"_invalid": True})
+    summary = {"telemetry": 0, "evidence": 0, "dropped": 0}
+    now = now_ts()
+    with write_txn(conn):
+        for item in entries:
+            if not isinstance(item, dict) or item.get("_invalid"):
+                summary["dropped"] += 1
+                continue
+            stream = str(item.get("stream") or "telemetry").lower()
+            etype = sanitize_text(item.get("type") or "", 80, collapse=True)
+            if not etype:
+                summary["dropped"] += 1
+                continue
+            ts_val = item.get("ts")
+            try:
+                ts = float(ts_val) if ts_val is not None else now
+            except Exception:
+                ts = now
+            session_id = item.get("session_id") or item.get("sessionID")
+            session_id = str(session_id) if session_id else None
+            project_id = item.get("project_id")
+            if project_id is None and session_id:
+                srow = get_session(conn, session_id)
+                if srow is not None:
+                    project_id = int(srow["project_id"])
+            payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+            source_event_id = item.get("source_event_id")
+            source_event_id = str(source_event_id)[:200] if source_event_id else None
+            payload_json = safe_payload_json(payload)
+            if stream == "evidence":
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO events(ts,session_id,project_id,identity_id,type,payload_json,source_event_id,created_ts)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (ts, session_id, project_id, PRIMARY_IDENTITY, etype, payload_json, source_event_id, now),
+                )
+                if cur.rowcount:
+                    summary["evidence"] += 1
+                continue
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO telemetry(ts,session_id,project_id,type,payload_json,source_event_id)"
+                " VALUES(?,?,?,?,?,?)",
+                (ts, session_id, project_id, etype, payload_json, source_event_id),
+            )
+            if cur.rowcount:
+                summary["telemetry"] += 1
+    json_dump(summary)
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    conn = connect()
+    summary = run_sync(conn, force=args.force, check=args.check, cwd=_cwd(args) if getattr(args, "cwd", None) else None)
+    if args.json:
+        json_dump(summary)
+    elif args.check:
+        if summary.get("ok"):
+            print("sync check: memo matches all applied operations")
+        else:
+            print(f"sync check: {len(summary.get('drift', []))} drift(s) found")
+            for d in summary.get("drift", []):
+                print(f"  op #{d.get('id')} {d.get('op_key')}: {d.get('reason') or d.get('error')}")
+    else:
+        print(f"sync: processed={summary['processed']} applied={summary['applied']} "
+              f"reconciled={summary['reconciled']} failed={summary['failed']} skipped={summary['skipped']}")
+        for op in summary.get("ops", []):
+            if op.get("error"):
+                print(f"  op #{op['id']} {op['op_key']} {op['status']}: {op['error']}")
+    if args.check:
+        return 0 if summary.get("ok") else 1
+    return 1 if summary.get("failed", 0) > 0 else 0
+
+
+EXPORT_TABLES = (
+    "identities", "identity_versions", "projects", "workstreams", "sessions",
+    "session_snapshots", "decisions", "events", "telemetry", "sync_operations",
+    "project_understanding", "project_understanding_versions", "settings",
+)
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    conn = connect()
+    lines: list[str] = []
+    counts: dict[str, int] = {}
+    for table in EXPORT_TABLES:
+        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        counts[table] = len(rows)
+        for row in rows:
+            lines.append(json.dumps({"table": table, "row": dict(row)}, ensure_ascii=False))
+    for line in lines:
+        print(line)
+    if args.json:
+        print(json.dumps({"exported": counts}, ensure_ascii=False))
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    conn = connect()
+    try:
+        with open(args.file, "r", encoding="utf-8") as fh:
+            content = fh.read()
+    except OSError as exc:
+        raise EvolveError(f"cannot read {args.file}: {exc}") from exc
+    entries: list[Any] = []
+    stripped = content.strip()
+    if not stripped:
+        entries = []
+    elif stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            entries = parsed if isinstance(parsed, list) else []
+        except Exception as exc:
+            raise EvolveError(f"invalid JSON import: {exc}") from exc
+    else:
+        for line in stripped.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception as exc:
+                raise EvolveError(f"invalid JSONL import line: {exc}") from exc
+            # Export with --json prints a trailing {"exported":...} summary line; ignore it.
+            if isinstance(obj, dict) and "table" not in obj and "exported" in obj:
+                continue
+            entries.append(obj)
+    counts: dict[str, int] = {}
+    with write_txn(conn):
+        for entry in entries:
+            if not isinstance(entry, dict) or "table" not in entry or "row" not in entry:
+                continue
+            table = str(entry["table"])
+            if table not in EXPORT_TABLES:
+                continue
+            row = entry["row"]
+            if not isinstance(row, dict) or not row:
+                continue
+            cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+            keys = [k for k in row.keys() if k in cols]
+            if not keys:
+                continue
+            sql = f"INSERT OR REPLACE INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})"
+            conn.execute(sql, [row[k] for k in keys])
+            counts[table] = counts.get(table, 0) + 1
+    if args.json:
+        json_dump({"imported": counts})
+    else:
+        print("imported " + ", ".join(f"{k}={v}" for k, v in counts.items() if v) if counts else "imported nothing")
+    return 0
+
+
+def cmd_forget(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    counts: dict[str, int] = {}
+
+    def bump(table: str, n: int) -> None:
+        counts[table] = counts.get(table, 0) + int(n or 0)
+
+    if not any((args.session, args.event is not None, args.project, args.all)):
+        raise EvolveError("forget needs at least one of --session, --event, --project, --all")
+    now = now_ts()
+    with write_txn(conn):
+        if args.session:
+            sid = args.session
+            for table in ("telemetry", "events", "session_snapshots"):
+                cur = conn.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
+                bump(table, cur.rowcount)
+            cur = conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            bump("sessions", cur.rowcount)
+            for ws in conn.execute("SELECT id FROM workstreams").fetchall():
+                latest_snap = conn.execute(
+                    "SELECT id, session_id FROM session_snapshots WHERE workstream_id=? ORDER BY ts DESC, id DESC LIMIT 1",
+                    (ws["id"],),
+                ).fetchone()
+                conn.execute(
+                    "UPDATE workstreams SET last_snapshot_id=?, last_session_id=? WHERE id=?",
+                    (latest_snap["id"] if latest_snap else None,
+                     latest_snap["session_id"] if latest_snap else None, ws["id"]),
+                )
+        if args.event is not None:
+            cur = conn.execute("DELETE FROM events WHERE id=?", (args.event,))
+            bump("events", cur.rowcount)
+        if args.project:
+            project = find_project(conn, cwd)
+            if project is None:
+                raise EvolveError("project not found for --project forget")
+            pid = int(project["id"])
+            root = project["root"]
+            for table in ("telemetry", "events", "session_snapshots", "decisions", "sessions",
+                          "project_understanding_versions", "project_understanding", "workstreams"):
+                if table == "project_understanding_versions":
+                    cur = conn.execute("DELETE FROM project_understanding_versions WHERE project_id=?", (pid,))
+                else:
+                    cur = conn.execute(f"DELETE FROM {table} WHERE project_id=?", (pid,))
+                bump(table, cur.rowcount)
+            # Drop sync ops belonging to this project.
+            for op in conn.execute("SELECT id, payload_json, desired_state_json FROM sync_operations").fetchall():
+                pr = ""
+                for raw in (op["payload_json"], op["desired_state_json"]):
+                    try:
+                        obj = json.loads(raw)
+                        pr = str(obj.get("project_root") or "")
+                        if pr:
+                            break
+                    except Exception:
+                        pass
+                if pr and os.path.realpath(pr) == os.path.realpath(root):
+                    cur = conn.execute("DELETE FROM sync_operations WHERE id=?", (op["id"],))
+                    bump("sync_operations", cur.rowcount)
+            cur = conn.execute("DELETE FROM projects WHERE id=?", (pid,))
+            bump("projects", cur.rowcount)
+        if args.all:
+            for table in reversed(EXPORT_TABLES):
+                cur = conn.execute(f"DELETE FROM {table}")
+                bump(table, cur.rowcount)
+            ts = now
+            conn.execute(
+                "INSERT OR IGNORE INTO identities(identity_id,name,owner,version,properties_json,created_ts,updated_ts)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (PRIMARY_IDENTITY, "Evolve", "reio", 1, json.dumps(DEFAULT_IDENTITY_PROPERTIES), ts, ts),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO identity_versions(identity_id,version,ts,reason,profile_json) VALUES(?,?,?,?,?)",
+                (PRIMARY_IDENTITY, 1, ts, "initial", json.dumps({"rules": []})),
+            )
+    if args.json:
+        json_dump({"forgot": counts, "hard": bool(args.hard)})
+    else:
+        print("forgot: " + (", ".join(f"{k}={v}" for k, v in counts.items() if v) or "nothing"))
+    return 0
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    conn = connect()
+    now = now_ts()
+    try:
+        telemetry_days = float(get_setting(conn, "telemetry.retention_days", default=14))
+    except Exception:
+        telemetry_days = 14.0
+    try:
+        events_days = float(get_setting(conn, "events.retention_days", default=365))
+    except Exception:
+        events_days = 365.0
+    try:
+        keep_per_session = int(get_setting(conn, "snapshot.keep_per_session", default=20))
+    except Exception:
+        keep_per_session = 20
+    keep_per_session = max(1, keep_per_session)
+
+    cut_tel = now - telemetry_days * 86400
+    cut_ev = now - events_days * 86400
+    cut_snap = now - events_days * 86400
+
+    tel_ids = [int(r["id"]) for r in conn.execute(
+        "SELECT id FROM telemetry WHERE ts < ?", (cut_tel,)
+    ).fetchall()]
+
+    snap_delete: list[int] = []
+    for sess in conn.execute("SELECT id FROM sessions").fetchall():
+        snaps = conn.execute(
+            "SELECT id, ts FROM session_snapshots WHERE session_id=? ORDER BY ts DESC, id DESC",
+            (sess["id"],),
+        ).fetchall()
+        for rank, s in enumerate(snaps):
+            if rank == 0:
+                continue  # never delete the newest snapshot without explicit manual action
+            if rank >= keep_per_session or float(s["ts"]) < cut_snap:
+                snap_delete.append(int(s["id"]))
+    # Also handle orphaned snapshots whose session row is gone.
+    for s in conn.execute("SELECT id, ts FROM session_snapshots ORDER BY ts DESC, id DESC").fetchall():
+        if int(s["id"]) in snap_delete:
+            continue
+        exists = conn.execute("SELECT 1 FROM sessions WHERE id=(SELECT session_id FROM session_snapshots WHERE id=?)",
+                              (s["id"],)).fetchone()
+        if exists is None:
+            snap_delete.append(int(s["id"]))
+
+    ev_ids = [int(r["id"]) for r in conn.execute(
+        "SELECT id FROM events WHERE ts < ?", (cut_ev,)
+    ).fetchall()]
+
+    sync_ids: list[int] = []
+    for op in conn.execute(
+        "SELECT id, status, updated_ts FROM sync_operations WHERE status IN ('applied','reconciled')"
+    ).fetchall():
+        if float(op["updated_ts"]) < cut_ev:
+            sync_ids.append(int(op["id"]))
+
+    summary = {
+        "dry_run": bool(args.dry_run),
+        "telemetry_deleted": len(tel_ids),
+        "snapshots_deleted": len(snap_delete),
+        "events_deleted": len(ev_ids),
+        "sync_ops_deleted": len(sync_ids),
+        "kept_latest_snapshot_per_session": True,
+    }
+    if not args.dry_run:
+        with write_txn(conn):
+            if tel_ids:
+                conn.executemany("DELETE FROM telemetry WHERE id=?", [(i,) for i in tel_ids])
+            if snap_delete:
+                conn.executemany("DELETE FROM session_snapshots WHERE id=?", [(i,) for i in snap_delete])
+                for ws in conn.execute("SELECT id FROM workstreams").fetchall():
+                    latest = conn.execute(
+                        "SELECT id, session_id FROM session_snapshots WHERE workstream_id=? ORDER BY ts DESC, id DESC LIMIT 1",
+                        (ws["id"],),
+                    ).fetchone()
+                    conn.execute(
+                        "UPDATE workstreams SET last_snapshot_id=?, last_session_id=? WHERE id=?",
+                        (latest["id"] if latest else None, latest["session_id"] if latest else None, ws["id"]),
+                    )
+            if ev_ids:
+                conn.executemany("DELETE FROM events WHERE id=?", [(i,) for i in ev_ids])
+            if sync_ids:
+                conn.executemany("DELETE FROM sync_operations WHERE id=?", [(i,) for i in sync_ids])
+    if args.json:
+        json_dump(summary)
+    else:
+        verb = "would prune" if args.dry_run else "pruned"
+        print(f"{verb}: telemetry={len(tel_ids)} snapshots={len(snap_delete)} events={len(ev_ids)} "
+              f"sync_ops={len(sync_ids)}")
+    return 0
+
+
+# --------------------------------------------------------------------------- argument parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="evolve",
+        description="Evolve — local collaboration continuity (workstreams, snapshots, decisions, sync outbox) for OpenCode 2.",
+    )
+    parser.add_argument("--version", action="version", version=f"evolve {VERSION}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add_cwd(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--cwd", help="directory used to resolve the project root (default: cwd)")
+
+    def add_json(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("status", help="identity, project, workstreams, decisions, sync and storage summary")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("resume", help="show the latest workstream resume with trust/drift")
+    add_cwd(sp); add_json(sp)
+    sp.add_argument("--workstream", help="workstream key")
+    sp.add_argument("--session", help="session id (uses its attached workstream if any)")
+    sp.set_defaults(func=cmd_resume)
+
+    wsp = sub.add_parser("workstream", help="manage workstreams (long-running goals within a project)")
+    wsub = wsp.add_subparsers(dest="workstream_cmd", required=True)
+    p = wsub.add_parser("create", help="create a workstream (optionally attach the session)")
+    p.add_argument("name", metavar="NAME"); p.add_argument("--objective", default=""); p.add_argument("--key")
+    p.add_argument("--session"); p.add_argument("--reassign", action="store_true"); add_cwd(p); add_json(p)
+    p.set_defaults(func=cmd_workstream)
+    p = wsub.add_parser("list", help="list active/paused workstreams (or all with --all)")
+    p.add_argument("--all", action="store_true"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_workstream)
+    p = wsub.add_parser("show", help="show a workstream with recent snapshots")
+    p.add_argument("key", metavar="KEY"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_workstream)
+    p = wsub.add_parser("attach", help="attach a session to a workstream")
+    p.add_argument("key", metavar="KEY"); p.add_argument("--session", required=True)
+    p.add_argument("--reassign", action="store_true"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_workstream)
+    p = wsub.add_parser("update", help="update workstream status/objective/next action")
+    p.add_argument("key", metavar="KEY")
+    p.add_argument("--status", choices=("active", "paused", "completed", "archived"))
+    p.add_argument("--objective"); p.add_argument("--next"); add_cwd(p); add_json(p)
+    p.set_defaults(func=cmd_workstream)
+
+    sp = sub.add_parser("snapshot", help="create a manual session snapshot")
+    sp.add_argument("--session"); sp.add_argument("--trigger", default="manual"); sp.add_argument("--note")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_snapshot)
+
+    sp = sub.add_parser("decide", help="record a structured decision with reasoning and alternatives")
+    sp.add_argument("decision", metavar="TEXT")
+    sp.add_argument("--reason", action="append", default=None, metavar="TEXT")
+    sp.add_argument("--alt", action="append", default=None, metavar="TEXT")
+    sp.add_argument("--supersedes", type=int, metavar="ID")
+    sp.add_argument("--session"); sp.add_argument("--source", choices=("agent", "user"), default="agent")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_decide)
+
+    sp = sub.add_parser("decisions", help="list active decisions (or all with --all)")
+    sp.add_argument("--all", action="store_true"); add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_decisions)
+
+    sp = sub.add_parser("decision-status", help="change a decision's status")
+    sp.add_argument("id", type=int, metavar="ID")
+    sp.add_argument("status", choices=("active", "superseded", "rejected"))
+    add_json(sp); sp.set_defaults(func=cmd_decision_status)
+
+    ssp = sub.add_parser("session", help="update or attach a session")
+    ssub = ssp.add_subparsers(dest="session_cmd", required=True)
+    p = ssub.add_parser("update", help="set session objective/next/state (manual override) or task metadata")
+    p.add_argument("--session", required=True); p.add_argument("--objective"); p.add_argument("--next")
+    p.add_argument("--completed", action="append", default=None, metavar="ITEM")
+    p.add_argument("--pending", action="append", default=None, metavar="ITEM")
+    p.add_argument("--blocked", action="append", default=None, metavar="ITEM")
+    p.add_argument("--task-class"); p.add_argument("--signals-json")
+    add_cwd(p); add_json(p); p.set_defaults(func=cmd_session)
+    p = ssub.add_parser("attach", help="attach a session to a workstream")
+    p.add_argument("--session", required=True); p.add_argument("--workstream", required=True)
+    p.add_argument("--reassign", action="store_true"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_session)
+
+    isp = sub.add_parser("identity", help="show the persistent collaboration identity")
+    isub = isp.add_subparsers(dest="identity_cmd", required=True)
+    p = isub.add_parser("show", help="show identity JSON")
+    add_json(p); p.set_defaults(func=cmd_identity)
+
+    sp = sub.add_parser("events", help="list long-lived collaboration evidence")
+    sp.add_argument("--session"); sp.add_argument("--type"); sp.add_argument("--limit", type=int, default=50)
+    add_json(sp); sp.set_defaults(func=cmd_events)
+
+    sp = sub.add_parser("context", help="query project workstreams/decisions/snapshots for concise context")
+    sp.add_argument("--query", required=True); sp.add_argument("--limit", type=int, default=5)
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_context)
+
+    sp = sub.add_parser("export", help="export all tables as JSONL")
+    sp.add_argument("--all", action="store_true"); add_json(sp); sp.set_defaults(func=cmd_export)
+
+    sp = sub.add_parser("import", help="import JSONL/JSON backup")
+    sp.add_argument("file", metavar="FILE"); add_json(sp); sp.set_defaults(func=cmd_import)
+
+    sp = sub.add_parser("forget", help="forget session/event/project/all data")
+    sp.add_argument("--session"); sp.add_argument("--event", type=int)
+    sp.add_argument("--project", action="store_true"); sp.add_argument("--all", action="store_true")
+    sp.add_argument("--hard", action="store_true"); add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_forget)
+
+    sp = sub.add_parser("prune", help="prune old telemetry/events/snapshots and old applied sync ops")
+    sp.add_argument("--dry-run", action="store_true"); sp.add_argument("--force", action="store_true")
+    add_json(sp); sp.set_defaults(func=cmd_prune)
+
+    sp = sub.add_parser("sync", help="process pending/failed memo sync operations (idempotent outbox)")
+    sp.add_argument("--force", action="store_true"); sp.add_argument("--check", action="store_true")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_sync)
+
+    # hidden/internal commands used by the OpenCode plugin
+    sp = sub.add_parser("_context", help=argparse.SUPPRESS)
+    sp.add_argument("--cwd"); sp.add_argument("--session", required=True)
+    sp.add_argument("--mode", choices=("first", "compaction"), default="first")
+    sp.add_argument("--budget", type=int, default=DEFAULT_CONTEXT_BUDGET)
+    sp.add_argument("--query", default=""); add_json(sp); sp.set_defaults(func=cmd__context)
+
+    sp = sub.add_parser("_compaction_state", help=argparse.SUPPRESS)
+    sp.add_argument("--cwd"); sp.add_argument("--session", required=True)
+    sp.add_argument("--budget", type=int, default=DEFAULT_COMPACTION_BUDGET)
+    sp.set_defaults(func=cmd__compaction_state)
+
+    sp = sub.add_parser("_snapshot", help=argparse.SUPPRESS)
+    sp.add_argument("--cwd"); sp.add_argument("--session"); sp.add_argument("--source", default="auto")
+    sp.add_argument("--trigger", default=None); sp.set_defaults(func=cmd__snapshot)
+
+    sp = sub.add_parser("_ingest", help=argparse.SUPPRESS)
+    sp.set_defaults(func=cmd__ingest)
+
+    hidden = {"_context", "_compaction_state", "_snapshot", "_ingest"}
+    try:
+        sub._choices_actions = [a for a in sub._choices_actions if getattr(a, "dest", None) not in hidden]
+        visible = [name for name in sub.choices.keys() if name not in hidden]
+        sub.metavar = "{" + ",".join(visible) + "}"
+    except Exception:
+        pass
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args) or 0)
+    except EvolveError as exc:
+        print(f"evolve: error: {exc}", file=sys.stderr)
+        return 1
+    except sqlite3.Error as exc:
+        print(f"evolve: database error: {exc}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

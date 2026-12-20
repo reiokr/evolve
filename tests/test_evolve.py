@@ -1,0 +1,1055 @@
+#!/usr/bin/env python3
+"""Unit/integration tests for evolve.py.
+
+Run with: /usr/bin/python3 -m unittest discover -s tests -v
+Tests use temporary EVOLVE_HOME / MEMO_HOME / REWIND_HOME and git repos; they
+never touch the real stores.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EVOLVE_PY = ROOT / "evolve.py"
+MEMO_PY = Path("/home/rk/projektid/memo/memo.py")
+REWIND_PY = Path("/home/rk/projektid/rewind/rewind.py")
+
+sys.path.insert(0, str(ROOT))
+import evolve as ev  # noqa: E402
+
+
+class EvolveTestBase(unittest.TestCase):
+    ENV_KEYS = ("EVOLVE_HOME", "MEMO_HOME", "REWIND_HOME", "MEMO_BIN", "REWIND_BIN", "EVOLVE_BIN", "EVOLVE_DISABLED")
+
+    def setUp(self) -> None:
+        self._saved_env = {k: os.environ.get(k) for k in self.ENV_KEYS}
+        self.tmp = tempfile.TemporaryDirectory(prefix="evolve-test-")
+        root = Path(self.tmp.name)
+        self.root = root
+        self.home = root / "home"
+        self.memo_home = root / "memo"
+        self.rewind_home = root / "rewind"
+        self.bin_dir = root / "bin"
+        self.work = root / "work"
+        for d in (self.home, self.memo_home, self.rewind_home, self.bin_dir, self.work):
+            d.mkdir(parents=True, exist_ok=True)
+        self.work = Path(os.path.realpath(self.work))
+        self._wrapper("memo", MEMO_PY)
+        self._wrapper("rewind", REWIND_PY)
+        self._wrapper("evolve", EVOLVE_PY)
+        self.env = {**os.environ}
+        for k in ("EVOLVE_DISABLED",):
+            self.env.pop(k, None)
+        self.env.update({
+            "EVOLVE_HOME": str(self.home),
+            "MEMO_HOME": str(self.memo_home),
+            "REWIND_HOME": str(self.rewind_home),
+            "MEMO_BIN": str(self.bin_dir / "memo"),
+            "REWIND_BIN": str(self.bin_dir / "rewind"),
+            "EVOLVE_BIN": str(self.bin_dir / "evolve"),
+        })
+        for k in self.ENV_KEYS:
+            if k in self.env:
+                os.environ[k] = self.env[k]
+            else:
+                os.environ.pop(k, None)
+        self._git_init()
+
+    def tearDown(self) -> None:
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def _wrapper(self, name: str, script: Path) -> None:
+        path = self.bin_dir / name
+        path.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def _git_init(self) -> None:
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.com")
+        self.git("config", "user.name", "Evolve Test")
+        (self.work / "a.txt").write_text("hello\n", encoding="utf-8")
+        self.git("add", "a.txt")
+        self.git("commit", "-qm", "init")
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        cp = subprocess.run(
+            ["git", *args], cwd=str(cwd or self.work), capture_output=True, text=True,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"},
+        )
+        if cp.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed: {cp.stderr}")
+        return cp.stdout
+
+    def evolve(self, *args: str, cwd: Path | None = None, input_text: str | None = None,
+               env_extra: dict[str, str] | None = None, expect: int = 0) -> subprocess.CompletedProcess:
+        env = {**self.env, **(env_extra or {})}
+        cp = subprocess.run(
+            [sys.executable, str(EVOLVE_PY), *args],
+            cwd=str(cwd or self.work), input=input_text, capture_output=True, text=True, env=env,
+        )
+        if expect is not None and cp.returncode != expect:
+            raise AssertionError(
+                f"evolve {' '.join(args)} exit {cp.returncode} != {expect}\nstdout:{cp.stdout}\nstderr:{cp.stderr}"
+            )
+        return cp
+
+    def evolve_json(self, *args: str, **kwargs) -> any:
+        cp = self.evolve(*args, "--json", **kwargs)
+        try:
+            return json.loads(cp.stdout)
+        except Exception as exc:
+            raise AssertionError(f"invalid JSON from evolve {' '.join(args)}: {exc}\n{cp.stdout}\n{cp.stderr}") from exc
+
+    def memo(self, *args: str, env_extra: dict[str, str] | None = None, expect: int = 0) -> subprocess.CompletedProcess:
+        cp = subprocess.run(
+            [self.env["MEMO_BIN"], *args], cwd=str(self.work), capture_output=True, text=True,
+            env={**self.env, **(env_extra or {})},
+        )
+        if expect is not None and cp.returncode != expect:
+            raise AssertionError(f"memo {' '.join(args)} exit {cp.returncode} != {expect}: {cp.stderr}")
+        return cp
+
+    def rewind(self, *args: str, expect: int = 0) -> subprocess.CompletedProcess:
+        cp = subprocess.run(
+            [self.env["REWIND_BIN"], *args], cwd=str(self.work), capture_output=True, text=True, env=self.env,
+        )
+        if expect is not None and cp.returncode != expect:
+            raise AssertionError(f"rewind {' '.join(args)} exit {cp.returncode} != {expect}: {cp.stderr}")
+        return cp
+
+    def db(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.home / "evolve.db"))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def digest(self, session_id: str, trigger: str = "idle", *, first_user: str = "", last_user: str = "",
+               todos=None, tool_counts=None, tool_errors: int = 0, title: str = "") -> dict:
+        return {
+            "sessionID": session_id, "trigger": trigger, "cwd": str(self.work), "title": title,
+            "messages": {
+                "firstUser": first_user, "lastUser": last_user, "lastAssistant": "",
+                "userCount": 1 if first_user else 0, "assistantCount": 0,
+            },
+            "todos": todos, "tool_counts": tool_counts or {}, "tool_errors": tool_errors,
+        }
+
+    def plugin_snapshot(self, digest: dict, expect: int = 0) -> dict:
+        cp = self.evolve("_snapshot", "--source", "plugin", "--trigger", digest.get("trigger", "idle"),
+                         input_text=json.dumps(digest), expect=expect)
+        return json.loads(cp.stdout)
+
+    def make_session_snapshot(self, session_id: str, workstream_key: str, *, objective: str = "",
+                              next_action: str = "", completed=None, pending=None,
+                              first_user: str = "", todos=None, ts: float | None = None) -> dict:
+        """Helper: create/attach workstream (if needed), set manual state, snapshot once."""
+        ws = self.evolve_json("workstream", "create", f"WS {workstream_key}", "--key", workstream_key,
+                              "--objective", objective, "--session", session_id)
+        if next_action or completed is not None or pending is not None:
+            args = ["session", "update", "--session", session_id]
+            if next_action:
+                args += ["--next", next_action]
+            for x in completed or []:
+                args += ["--completed", x]
+            for x in pending or []:
+                args += ["--pending", x]
+            self.evolve(*args, "--json")
+        if ts is not None:
+            # Direct timestamp injection is used only by prune tests.
+            conn = ev.connect()
+            with ev.write_txn(conn):
+                conn.execute("UPDATE sessions SET manual_json=?, updated_ts=? WHERE id=?",
+                             (json.dumps({k: v for k, v in {
+                                 "objective": objective or None,
+                                 "next_action": next_action or None,
+                                 "completed": completed,
+                                 "pending": pending,
+                             }.items() if v is not None}), ts), session_id)
+            conn.close()
+        if todos is not None or first_user:
+            return self.plugin_snapshot(self.digest(session_id, "idle", first_user=first_user,
+                                                    todos=todos, title=objective))
+        self.evolve("snapshot", "--session", session_id, "--json")
+        return {"workstream": ws, "session_id": session_id}
+
+
+class IdentityAndWorkstreamTests(EvolveTestBase):
+    def test_identity_and_store_permissions(self) -> None:
+        ident = self.evolve_json("identity", "show")
+        self.assertEqual(ident["identity_id"], "reio-primary")
+        self.assertEqual(ident["name"], "Evolve")
+        self.assertEqual(ident["owner"], "reio")
+        self.assertEqual(ident["version"], 1)
+        self.assertEqual(ident["properties"], {
+            "continuity": True, "adaptive_behavior": True,
+            "cross_project_memory": True, "cross_model_identity": True,
+        })
+        self.assertEqual(stat.S_IMODE(self.home.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.home / "evolve.db").stat().st_mode), 0o600)
+        conn = self.db()
+        self.assertGreaterEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        conn.close()
+
+    def test_workstream_create_list_show_update_attach_rules(self) -> None:
+        p1 = self.evolve_json("workstream", "create", "Memo database", "--objective", "Develop memory storage",
+                              "--key", "memo-database", "--session", "ses_A")
+        self.assertEqual(p1["workstream"]["key"], "memo-database")
+        self.assertTrue(p1["attached"])
+        p2 = self.evolve_json("workstream", "create", "Memo UI", "--objective", "Fix session list", "--key", "memo-ui")
+        self.assertEqual(p2["workstream"]["status"], "active")
+        # duplicate key
+        dup = self.evolve("workstream", "create", "Dup", "--key", "memo-database", expect=1)
+        self.assertIn("already exists", dup.stderr)
+        # invalid key
+        bad = self.evolve("workstream", "create", "Bad", "--key", "Bad Key!", expect=1)
+        self.assertIn("invalid workstream key", bad.stderr)
+        # list active/paused
+        lst = self.evolve_json("workstream", "list")
+        self.assertEqual({w["key"] for w in lst}, {"memo-database", "memo-ui"})
+        # show
+        shown = self.evolve_json("workstream", "show", "memo-database")
+        self.assertEqual(shown["workstream"]["objective"], "Develop memory storage")
+        self.assertEqual(shown["snapshots"], [])
+        self.assertEqual(shown["sessions_count"], 1)
+        # attach before any snapshots is allowed without --reassign
+        att = self.evolve_json("workstream", "attach", "memo-ui", "--session", "ses_A")
+        self.assertEqual(att["workstream"]["key"], "memo-ui")
+        # after a snapshot, reassigning needs --reassign
+        self.evolve_json("snapshot", "--session", "ses_A")
+        refused = self.evolve("workstream", "attach", "memo-database", "--session", "ses_A", expect=1)
+        self.assertIn("already has snapshots", refused.stderr)
+        ok = self.evolve_json("workstream", "attach", "memo-database", "--session", "ses_A", "--reassign")
+        self.assertEqual(ok["workstream"]["key"], "memo-database")
+        # update fields
+        upd = self.evolve_json("workstream", "update", "memo-database", "--status", "paused",
+                               "--objective", "New objective", "--next", "Implement validation")
+        self.assertEqual(upd["status"], "paused")
+        self.assertEqual(upd["objective"], "New objective")
+        self.assertEqual(upd["next_action"], "Implement validation")
+        # completed disappears from default list, visible with --all
+        self.evolve_json("workstream", "update", "memo-ui", "--status", "completed")
+        keys = {w["key"] for w in self.evolve_json("workstream", "list")}
+        self.assertNotIn("memo-ui", keys)
+        keys_all = {w["key"] for w in self.evolve_json("workstream", "list", "--all")}
+        self.assertIn("memo-ui", keys_all)
+        # attaching to a completed workstream is refused
+        refused_completed = self.evolve("workstream", "attach", "memo-ui", "--session", "ses_new", expect=1)
+        self.assertIn("cannot attach", refused_completed.stderr)
+        # update requires a field
+        self.evolve("workstream", "update", "memo-database", expect=1)
+
+    def test_session_attach_command(self) -> None:
+        self.evolve_json("workstream", "create", "Alpha", "--key", "alpha", "--objective", "Alpha work")
+        out = self.evolve_json("session", "attach", "--session", "ses_X", "--workstream", "alpha")
+        self.assertTrue(out["attached"])
+        self.assertEqual(out["workstream"]["key"], "alpha")
+        missing = self.evolve("session", "attach", "--session", "ses_X", "--workstream", "nope", expect=1)
+        self.assertIn("not found", missing.stderr)
+
+
+class SnapshotAndGitTests(EvolveTestBase):
+    def test_manual_snapshot_dedupe_state_and_git_fields(self) -> None:
+        upd = self.evolve_json("session", "update", "--session", "ses_1", "--objective", "Build X",
+                               "--next", "Step Y", "--completed", "A", "--pending", "B", "--blocked", "C")
+        self.assertEqual(upd["manual"]["objective"], "Build X")
+        snap = self.evolve_json("snapshot", "--session", "ses_1", "--note", "first")
+        self.assertIsNone(snap["skipped"])
+        s = snap["snapshot"]
+        self.assertEqual(s["objective"], "Build X")
+        self.assertEqual(s["next_action"], "Step Y")
+        self.assertEqual(s["state"], {"completed": ["A"], "pending": ["B"], "blocked": ["C"]})
+        self.assertTrue(s["working_tree_clean"])
+        self.assertIsNone(s["dirty_fingerprint"])
+        self.assertEqual(s["dirty_fingerprint_status"], "ok")
+        self.assertEqual(s["git_commit"], self.git("rev-parse", "HEAD").strip())
+        self.assertEqual(s["trigger"], "manual")
+        # unchanged snapshot -> skipped
+        snap2 = self.evolve_json("snapshot", "--session", "ses_1")
+        self.assertEqual(snap2["skipped"], "unchanged")
+        self.assertEqual(snap2["snapshot"]["id"], s["id"])
+        # changing a file changes the git fingerprint -> new snapshot
+        (self.work / "a.txt").write_text("changed\n", encoding="utf-8")
+        snap3 = self.evolve_json("snapshot", "--session", "ses_1")
+        self.assertIsNone(snap3["skipped"])
+        s3 = snap3["snapshot"]
+        self.assertNotEqual(s3["id"], s["id"])
+        self.assertFalse(s3["working_tree_clean"])
+        self.assertTrue(s3["dirty_fingerprint"].startswith("sha256:"))
+        self.assertEqual(s3["dirty_fingerprint_status"], "ok")
+        self.assertIn("a.txt", s3["dirty_files"])
+        # clearing manual fields falls back to todo/derived values
+        self.evolve_json("session", "update", "--session", "ses_1", "--completed", "", "--objective", "")
+        # (only checks CLI accepts empty-string clear; state derives from empty manual lists)
+        # input validation
+        self.evolve("session", "update", "--session", "ses_1", "--signals-json", "[1,2]", expect=1)
+
+    def test_dirty_fingerprint_is_content_sensitive(self) -> None:
+        def snap() -> dict:
+            return self.evolve_json("snapshot", "--session", "ses_fp")["snapshot"]
+
+        s0 = snap()
+        self.assertTrue(s0["working_tree_clean"])
+        self.assertIsNone(s0["dirty_fingerprint"])
+
+        (self.work / "a.txt").write_text("version one\n", encoding="utf-8")
+        s1 = snap()
+        f1 = s1["dirty_fingerprint"]
+        self.assertIsNotNone(f1)
+        self.assertEqual(s1["dirty_fingerprint_status"], "ok")
+
+        # same HEAD, same dirty status, different tracked content -> different fingerprint
+        (self.work / "a.txt").write_text("version two\n", encoding="utf-8")
+        s2 = snap()
+        f2 = s2["dirty_fingerprint"]
+        self.assertNotEqual(f1, f2)
+        self.assertEqual(s1["git_commit"], s2["git_commit"])
+        self.assertFalse(s1["working_tree_clean"])
+        self.assertFalse(s2["working_tree_clean"])
+
+        # untracked file content is included
+        (self.work / "new.txt").write_text("untracked one\n", encoding="utf-8")
+        f3 = snap()["dirty_fingerprint"]
+        self.assertNotEqual(f2, f3)
+        (self.work / "new.txt").write_text("untracked two\n", encoding="utf-8")
+        f4 = snap()["dirty_fingerprint"]
+        self.assertNotEqual(f3, f4)
+        # identical state (same content) would dedupe; verify via module git_info directly
+        g_a = ev.git_info(str(self.work))
+        g_b = ev.git_info(str(self.work))
+        self.assertEqual(g_a["dirty_fingerprint"], g_b["dirty_fingerprint"])
+        self.assertEqual(g_a["dirty_fingerprint_status"], "ok")
+
+        # clean after commit -> unambiguous
+        self.git("add", "a.txt", "new.txt")
+        self.git("commit", "-qm", "second")
+        s5 = snap()
+        self.assertTrue(s5["working_tree_clean"])
+        self.assertIsNone(s5["dirty_fingerprint"])
+        self.assertEqual(s5["dirty_fingerprint_status"], "ok")
+
+    def test_dirty_fingerprint_truncated_when_many_untracked(self) -> None:
+        for i in range(205):
+            (self.work / f"u{i:03d}.txt").write_text(f"x{i}\n", encoding="utf-8")
+        info = ev.git_info(str(self.work))
+        self.assertFalse(info["working_tree_clean"])
+        self.assertEqual(info["dirty_fingerprint_status"], "truncated")
+        self.assertIsNotNone(info["dirty_fingerprint"])
+
+    def test_outside_git_repo_and_trust_medium(self) -> None:
+        plain = Path(self.tmp.name) / "plain"
+        plain.mkdir()
+        self.evolve_json("workstream", "create", "Plain", "--key", "plain", "--objective", "Do work",
+                         "--session", "ses_plain", cwd=plain)
+        digest = self.digest("ses_plain", "idle", first_user="Do work")
+        digest["cwd"] = str(plain)
+        self.evolve("_snapshot", "--source", "plugin", "--trigger", "idle", "--cwd", str(plain),
+                    input_text=json.dumps(digest))
+        ctx = self.evolve_json("_context", "--cwd", str(plain), "--session", "ses_plain2", "--mode", "first",
+                               "--query", "plain", cwd=plain)
+        self.assertTrue(ctx["attached"])
+        self.assertEqual(ctx["snapshot"]["working_tree_clean"], None)
+        self.assertEqual(ctx["trust"]["level"], "medium")
+        self.assertIn("Trust: medium — unverified", ctx["block"])
+        self.assertIn("git unavailable", ctx["block"])
+
+
+class ContextAndDecisionTests(EvolveTestBase):
+    def test_workstream_candidates_vs_auto_attach_and_resume_selection(self) -> None:
+        # Workstream A with an older snapshot
+        ws_a = self.evolve_json("workstream", "create", "Memo database", "--key", "memo-database",
+                                "--objective", "Develop memory storage", "--session", "ses_A")
+        self.evolve_json("session", "update", "--session", "ses_A", "--objective", "Implement experience storage",
+                         "--next", "Implement validation layer",
+                         "--completed", "Database schema", "--pending", "Experience validation")
+        self.evolve("snapshot", "--session", "ses_A", "--json")
+        # Workstream B & C with newer snapshots
+        self.evolve_json("workstream", "create", "Memo UI", "--key", "memo-ui",
+                         "--objective", "Fix session list", "--session", "ses_B")
+        self.evolve("snapshot", "--session", "ses_B", "--json")
+        time.sleep(0.01)
+        self.evolve_json("workstream", "create", "Memo search", "--key", "memo-search",
+                         "--objective", "Test new ranking algorithm", "--session", "ses_C")
+        self.evolve("snapshot", "--session", "ses_C", "--json")
+
+        # Ambiguous new session: Estonian query doesn't token-match English keys -> candidates, no auto-attach
+        ctx1 = self.evolve_json("_context", "--session", "ses_D", "--mode", "first",
+                                "--query", "jätkame andmebaasi arendamist")
+        self.assertFalse(ctx1["attached"])
+        self.assertFalse(ctx1["auto_attached"])
+        self.assertIsNone(ctx1["workstream"])
+        self.assertEqual(len(ctx1["candidates"]), 3)
+        self.assertIn("Workstream candidates", ctx1["block"])
+        self.assertNotIn("Previous session snapshot", ctx1["block"])
+        self.assertIn("memo-database", ctx1["block"])
+        conn = self.db()
+        row = conn.execute("SELECT workstream_id FROM sessions WHERE id='ses_D'").fetchone()
+        conn.close()
+        self.assertIsNone(row["workstream_id"])
+
+        # Clear token match -> auto-attach, resume must come from workstream A (not newest C)
+        ctx2 = self.evolve_json("_context", "--session", "ses_D", "--mode", "first",
+                                "--query", "please continue memo-database work")
+        self.assertTrue(ctx2["attached"])
+        self.assertTrue(ctx2["auto_attached"])
+        self.assertEqual(ctx2["workstream"]["key"], "memo-database")
+        self.assertEqual(ctx2["candidates"], [])
+        self.assertEqual(ctx2["snapshot"]["session_id"], "ses_A")
+        self.assertEqual(ctx2["snapshot"]["objective"], "Implement experience storage")
+        self.assertEqual(ctx2["snapshot"]["next_action"], "Implement validation layer")
+        self.assertEqual(ctx2["trust"]["level"], "high")
+        self.assertIn("<evolve-context>", ctx2["block"])
+        self.assertIn("Workstream: memo-database — Develop memory storage", ctx2["block"])
+        self.assertIn("Objective: Implement experience storage", ctx2["block"])
+        self.assertIn("Next: Implement validation layer", ctx2["block"])
+        self.assertIn("Pending: Experience validation", ctx2["block"])
+        self.assertIn("Completed: Database schema", ctx2["block"])
+        self.assertIn("Trust: high — git verified", ctx2["block"])
+        self.assertLessEqual(len(ctx2["block"]), 1500)
+        # telemetry + session counters recorded
+        conn = self.db()
+        srow = conn.execute("SELECT workstream_id, context_injections, context_chars_total FROM sessions WHERE id='ses_D'").fetchone()
+        self.assertEqual(srow["workstream_id"], ctx2["workstream"]["id"])
+        self.assertEqual(srow["context_injections"], 2)  # ctx1 + ctx2 both produced blocks
+        self.assertEqual(srow["context_chars_total"], len(ctx1["block"]) + len(ctx2["block"]))
+        trow = conn.execute("SELECT COUNT(*) AS n FROM telemetry WHERE type='context.injected' AND session_id='ses_D'").fetchone()
+        self.assertEqual(trow["n"], 2)
+        conn.close()
+
+        # Public resume chooses attached workstream for a session and supports explicit --workstream
+        res = self.evolve_json("resume", "--session", "ses_D")
+        self.assertEqual(res["workstream"]["key"], "memo-database")
+        self.assertEqual(res["snapshot"]["session_id"], "ses_A")
+        res_c = self.evolve_json("resume", "--workstream", "memo-search")
+        self.assertEqual(res_c["snapshot"]["session_id"], "ses_C")
+        # Unknown workstream -> error
+        self.evolve("resume", "--workstream", "nope", expect=1)
+
+    def test_planless_read_only_snapshot_does_not_overwrite_workstream_state(self) -> None:
+        self.evolve_json("workstream", "create", "Plan WS", "--key", "plan-ws", "--objective", "Ship planner",
+                         "--session", "ses_plan_a")
+        self.evolve_json("session", "update", "--session", "ses_plan_a", "--objective", "Planner objective",
+                         "--next", "Implement planner", "--completed", "Design", "--pending", "Implement planner")
+        snap_a = self.evolve("snapshot", "--session", "ses_plan_a", "--json").stdout
+        snap_a_id = json.loads(snap_a)["snapshot"]["id"]
+        # A read-only continuation session: attached, discusses, makes no file changes and sets no manual state/todos.
+        self.evolve_json("session", "attach", "--session", "ses_plan_b", "--workstream", "plan-ws")
+        digest = self.digest("ses_plan_b", "execution", first_user="Kus me pooleli jäime? Ära midagi muuda.")
+        self.plugin_snapshot(digest)
+        conn = self.db()
+        rows = conn.execute("SELECT id, has_plan, next_action FROM session_snapshots WHERE session_id='ses_plan_b'").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["has_plan"], 0)
+        conn.close()
+        # Workstream pointers/state must still point at the planful snapshot from session A.
+        ws = self.evolve_json("workstream", "show", "plan-ws")["workstream"]
+        self.assertEqual(ws["last_session_id"], "ses_plan_a")
+        self.assertEqual(ws["last_snapshot_id"], snap_a_id)
+        self.assertEqual(ws["next_action"], "Implement planner")
+        res = self.evolve_json("resume", "--workstream", "plan-ws")
+        self.assertEqual(res["snapshot"]["session_id"], "ses_plan_a")
+        self.assertEqual(res["snapshot"]["objective"], "Planner objective")
+        self.assertEqual(res["snapshot"]["state"]["pending"], ["Implement planner"])
+        # A compaction context for the read-only session falls back to the workstream's planful snapshot.
+        ctx = self.evolve_json("_context", "--session", "ses_plan_b", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx["snapshot"]["session_id"], "ses_plan_a")
+        self.assertIn("Objective: Planner objective", ctx["block"])
+        self.assertIn("Pending: Implement planner", ctx["block"])
+        self.assertIn("Next: Implement planner", ctx["block"])
+
+    def test_generic_verb_in_objective_does_not_auto_attach(self) -> None:
+        # Active workstream objective has "Add SQLite persistence to the notes app"; a new task that
+        # merely shares the generic verb "add"/"note" must NOT auto-attach; candidates are shown and
+        # the session stays unassigned until the agent explicitly attaches/creates a workstream.
+        self.evolve_json("workstream", "create", "Notes SQLite persistence", "--key", "notes-persistence",
+                         "--objective", "Add SQLite persistence to the notes app", "--session", "ses_g1")
+        self.evolve("snapshot", "--session", "ses_g1", "--json")
+        ctx = self.evolve_json("_context", "--session", "ses_g2", "--mode", "first",
+                               "--query", "Add text and tag search to the note data model. Kasuta todowrite-i plaaniks.")
+        self.assertFalse(ctx["attached"])
+        self.assertFalse(ctx["auto_attached"])
+        self.assertIsNone(ctx["workstream"])
+        self.assertEqual([c["key"] for c in ctx["candidates"]], ["notes-persistence"])
+        self.assertIn("Workstream candidates", ctx["block"])
+        conn = self.db()
+        self.assertIsNone(conn.execute("SELECT workstream_id FROM sessions WHERE id='ses_g2'").fetchone()["workstream_id"])
+        conn.close()
+        # Explicit key phrase still auto-attaches (even though "notes" is the only token in the key).
+        ctx2 = self.evolve_json("_context", "--session", "ses_g3", "--mode", "first",
+                                "--query", "please continue notes-persistence")
+        self.assertTrue(ctx2["auto_attached"])
+        self.assertEqual(ctx2["workstream"]["key"], "notes-persistence")
+        # Natural two-token phrase (key without hyphen) is strong enough too.
+        ctx3 = self.evolve_json("_context", "--session", "ses_g4", "--mode", "first",
+                                "--query", "jätkame notes persistence tööd")
+        self.assertTrue(ctx3["auto_attached"])
+        self.assertEqual(ctx3["workstream"]["key"], "notes-persistence")
+        # A single generic content word is not enough (only 1 matched token, no exact phrase).
+        ctx4 = self.evolve_json("_context", "--session", "ses_g5", "--mode", "first",
+                                "--query", "add something unrelated")
+        self.assertFalse(ctx4["auto_attached"])
+        self.assertFalse(ctx4["attached"])
+
+    def test_session_reassignment_moves_snapshots_and_repairs_old_workstream(self) -> None:
+        # Workstream A with its own snapshot.
+        self.evolve_json("workstream", "create", "Alpha", "--key", "alpha", "--objective", "Alpha goal",
+                         "--session", "ses_ra")
+        self.evolve_json("session", "update", "--session", "ses_ra", "--objective", "Alpha objective",
+                         "--next", "Alpha next")
+        self.evolve("snapshot", "--session", "ses_ra", "--json")
+        snap_a = self.evolve_json("workstream", "show", "alpha")["snapshots"][0]["id"]
+        # A new session gets an orphan snapshot while unassigned (like a periodic snapshot before the
+        # agent has created its own workstream), then creates workstream beta and attaches to it.
+        self.evolve_json("session", "attach", "--session", "ses_rb", "--workstream", "alpha", "--reassign")
+        self.evolve("snapshot", "--session", "ses_rb", "--json")
+        self.evolve_json("workstream", "create", "Beta", "--key", "beta", "--objective", "Beta goal",
+                         "--session", "ses_rb", "--reassign")
+        beta = self.evolve_json("workstream", "show", "beta")
+        self.assertEqual(len(beta["snapshots"]), 1)
+        self.assertEqual(beta["snapshots"][0]["session_id"], "ses_rb")
+        self.assertEqual(beta["workstream"]["last_session_id"], "ses_rb")
+        self.assertEqual(beta["workstream"]["last_snapshot_id"], beta["snapshots"][0]["id"])
+        # Alpha's pointers were repaired back to its own remaining snapshot.
+        alpha = self.evolve_json("workstream", "show", "alpha")["workstream"]
+        self.assertEqual(alpha["last_session_id"], "ses_ra")
+        self.assertEqual(alpha["last_snapshot_id"], snap_a)
+        self.assertEqual(alpha["next_action"], "Alpha next")
+        # Orphan snapshots of a session (workstream_id NULL) are adopted when the session is attached.
+        self.evolve("snapshot", "--session", "ses_orphan", "--json")
+        self.evolve("session", "update", "--session", "ses_orphan", "--objective", "Orphan objective")
+        self.evolve("snapshot", "--session", "ses_orphan", "--json")
+        self.evolve_json("session", "attach", "--session", "ses_orphan", "--workstream", "beta", "--reassign")
+        beta2 = self.evolve_json("workstream", "show", "beta")["workstream"]
+        self.assertEqual(beta2["last_session_id"], "ses_orphan")
+        self.assertEqual(beta2["last_snapshot_id"],
+                         self.evolve_json("workstream", "show", "beta")["snapshots"][0]["id"])
+        # Title/model metadata from the digest is persisted on sessions.
+        digest = self.digest("ses_meta", "idle", first_user="Meta task", title="Meta title")
+        digest["model"] = {"providerID": "test", "id": "demo-model"}
+        self.evolve("_snapshot", "--source", "auto", "--trigger", "idle", input_text=json.dumps(digest))
+        conn = self.db()
+        row = conn.execute("SELECT title, model_json FROM sessions WHERE id='ses_meta'").fetchone()
+        conn.close()
+        self.assertEqual(row["title"], "Meta title")
+        self.assertEqual(json.loads(row["model_json"]), {"providerID": "test", "id": "demo-model"})
+
+    def test_empty_project_context_and_budget(self) -> None:
+        empty = self.evolve_json("_context", "--session", "ses_empty", "--mode", "first", "--query", "hello")
+        self.assertEqual(empty["block"], "")
+        self.assertEqual(empty["chars"], 0)
+        self.assertEqual(empty["items"], [])
+        conn = self.db()
+        n = conn.execute("SELECT COUNT(*) AS n FROM telemetry WHERE type='context.injected' AND session_id='ses_empty'").fetchone()["n"]
+        self.assertEqual(n, 0)
+        conn.close()
+
+        # Budget clamp and truncation with long workstream/decision content
+        self.evolve_json("workstream", "create", "Mega", "--key", "mega", "--objective", "objective " * 60,
+                         "--session", "ses_long")
+        self.evolve_json("decide", "decision " * 100, "--reason", "reason", "--session", "ses_long")
+        small = self.evolve_json("_context", "--session", "ses_long", "--mode", "first", "--query", "mega",
+                                 "--budget", "120")
+        self.assertLessEqual(len(small["block"]), 300)
+        self.assertTrue(small["block"].startswith("<evolve-context>"))
+        self.assertTrue(small["block"].endswith("</evolve-context>"))
+
+    def test_decisions_supersede_status_context_query_and_secrets(self) -> None:
+        d1 = self.evolve_json("decide", "Use PostgreSQL", "--reason", "Relational data requirements",
+                              "--reason", "Vector search support", "--alt", "SQLite", "--session", "ses_dec",
+                              "--source", "agent")
+        self.assertEqual(d1["status"], "active")
+        self.assertEqual(d1["reasoning"], ["Relational data requirements", "Vector search support"])
+        self.assertEqual(d1["alternatives"], ["SQLite"])
+        self.assertEqual(d1["source"], "agent")
+        d2 = self.evolve_json("decide", "Keep provider independence", "--reason", "Model portability",
+                              "--alt", "OpenAI-only", "--session", "ses_dec")
+        # supersede d1
+        d3 = self.evolve_json("decide", "Use SQLite with pgvector alternative", "--reason", "Simpler local setup",
+                              "--supersedes", str(d1["id"]), "--session", "ses_dec")
+        self.assertEqual(d3["supersedes"], d1["id"])
+        active = self.evolve_json("decisions")
+        active_ids = {d["id"] for d in active}
+        self.assertNotIn(d1["id"], active_ids)
+        self.assertIn(d2["id"], active_ids)
+        self.assertIn(d3["id"], active_ids)
+        all_decs = {d["id"]: d for d in self.evolve_json("decisions", "--all")}
+        self.assertEqual(all_decs[d1["id"]]["status"], "superseded")
+        # cannot supersede a non-active decision
+        self.evolve("decide", "Again", "--supersedes", str(d1["id"]), expect=1)
+        # decision-status
+        rej = self.evolve_json("decision-status", str(d2["id"]), "rejected")
+        self.assertEqual(rej["status"], "rejected")
+        active_ids = {d["id"] for d in self.evolve_json("decisions")}
+        self.assertNotIn(d2["id"], active_ids)
+        # context query finds decision reasoning/alternatives among active decisions
+        found = self.evolve_json("context", "--query", "SQLite pgvector")
+        texts = [r["text"] for r in found["results"]]
+        self.assertTrue(any("SQLite with pgvector alternative" in t for t in texts))
+        # context block contains active decision only (not superseded/rejected)
+        ctx = self.evolve_json("_context", "--session", "ses_dec2", "--mode", "first", "--query", "database")
+        self.assertIn("Decisions:", ctx["block"])
+        self.assertIn(f"Use SQLite with pgvector alternative (#{d3['id']})", ctx["block"])
+        self.assertNotIn("Use PostgreSQL", ctx["block"])
+        self.assertNotIn("Keep provider independence", ctx["block"])
+        # events recorded
+        evs = self.evolve_json("events", "--type", "decision.recorded")
+        self.assertGreaterEqual(len(evs), 3)
+        # secret redaction in decision text
+        secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+        red = self.evolve_json("decide", f"Use token {secret} for api", "--reason", "because")
+        self.assertNotIn(secret, json.dumps(red))
+        self.assertIn("[redacted]", red["decision"])
+
+    def test_compaction_mode_and_state_and_trust_sources(self) -> None:
+        # Session A on workstream W with an old snapshot; session B attached to W with a newer snapshot
+        self.evolve_json("workstream", "create", "Memo db", "--key", "memo-db", "--objective", "DB work",
+                         "--session", "ses_A")
+        self.evolve_json("session", "update", "--session", "ses_A", "--objective", "Old objective",
+                         "--pending", "Old pending")
+        self.evolve("snapshot", "--session", "ses_A", "--json")
+        self.evolve_json("workstream", "attach", "memo-db", "--session", "ses_B", "--reassign")
+        self.evolve_json("session", "update", "--session", "ses_B", "--objective", "Current objective",
+                         "--next", "Current next", "--pending", "Current pending")
+        self.evolve("snapshot", "--session", "ses_B", "--json")
+        self.evolve_json("decide", "Use PostgreSQL", "--reason", "Relational data", "--session", "ses_B")
+
+        # compaction context must use the CURRENT session's latest snapshot (B), not another session's
+        ctx = self.evolve_json("_context", "--session", "ses_B", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx["snapshot"]["session_id"], "ses_B")
+        self.assertEqual(ctx["snapshot"]["objective"], "Current objective")
+        self.assertIn("Objective: Current objective", ctx["block"])
+        self.assertIn("Decisions: Use PostgreSQL", ctx["block"])
+
+        # compaction state helper includes state and active decisions
+        comp = self.evolve("_compaction_state", "--session", "ses_B").stdout
+        self.assertIn("[EVOLVE COMPACTION STATE]", comp)
+        self.assertIn("Workstream: memo-db — DB work", comp)
+        self.assertIn("Objective: Current objective", comp)
+        self.assertIn("Pending: Current pending", comp)
+        self.assertIn("Next: Current next", comp)
+        self.assertIn("Active decisions: Use PostgreSQL", comp)
+        # unknown session in an empty project -> empty
+        empty_dir = Path(self.tmp.name) / "empty-proj"
+        empty_dir.mkdir()
+        self.assertEqual(
+            self.evolve("_compaction_state", "--session", "ses_none", cwd=empty_dir).stdout.strip(), ""
+        )
+
+        # working tree drift -> trust low
+        (self.work / "a.txt").write_text("dirty now\n", encoding="utf-8")
+        ctx_drift = self.evolve_json("_context", "--session", "ses_B", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx_drift["trust"]["level"], "low")
+        self.assertIn("Trust: low — changed since snapshot (verify files)", ctx_drift["block"])
+        self.assertIn("verify files", ctx_drift["block"])
+
+        # same HEAD dirtiness but content changes -> fingerprint differs -> still low
+        (self.work / "a.txt").write_text("dirty differently\n", encoding="utf-8")
+        ctx_drift2 = self.evolve_json("_context", "--session", "ses_B", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx_drift2["trust"]["level"], "low")
+        # commit -> clean but HEAD changed -> still low
+        self.git("add", "a.txt")
+        self.git("commit", "-qm", "dirty commit")
+        ctx_drift3 = self.evolve_json("_context", "--session", "ses_B", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx_drift3["trust"]["level"], "low")
+        # new snapshot -> high again
+        self.evolve("snapshot", "--session", "ses_B", "--json")
+        ctx_ok = self.evolve_json("_context", "--session", "ses_B", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx_ok["trust"]["level"], "high")
+
+        # snapshot itself dirty + working tree still dirty at same HEAD, but different content:
+        # both fingerprints are complete and differ -> low (not "medium incomplete").
+        (self.work / "a.txt").write_text("dirty one\n", encoding="utf-8")
+        self.evolve("snapshot", "--session", "ses_B", "--json")
+        ctx_dirty_snap = self.evolve_json("_context", "--session", "ses_B", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx_dirty_snap["trust"]["level"], "high")
+        (self.work / "a.txt").write_text("dirty two\n", encoding="utf-8")
+        ctx_dirty_changed = self.evolve_json("_context", "--session", "ses_B", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx_dirty_changed["trust"]["level"], "low")
+        self.assertTrue(ctx_dirty_changed["trust"]["drift"]["git"])
+        self.assertIn("fingerprint differs", ctx_dirty_changed["trust"]["detail"])
+        self.assertIn("Trust: low — changed since snapshot (verify files)", ctx_dirty_changed["block"])
+
+        # Unavailable/truncated fingerprint with both dirty stays medium (incomplete), not low.
+        (self.work / "a.txt").write_text("dirty two\n", encoding="utf-8")
+        conn = self.db()
+        conn.execute(
+            "UPDATE session_snapshots SET dirty_fingerprint_status='truncated'"
+            " WHERE id=(SELECT id FROM session_snapshots WHERE session_id='ses_B' ORDER BY id DESC LIMIT 1)"
+        )
+        conn.commit(); conn.close()
+        ctx_incomplete = self.evolve_json("_context", "--session", "ses_B", "--mode", "compaction", "--query", "continue")
+        self.assertEqual(ctx_incomplete["trust"]["level"], "medium")
+        self.assertIn("fingerprint", ctx_incomplete["trust"]["detail"])
+
+    def test_rewind_drift_marks_trust_low(self) -> None:
+        self.evolve_json("workstream", "create", "RW", "--key", "rw", "--objective", "Rewind test", "--session", "ses_rw")
+        self.evolve("snapshot", "--session", "ses_rw", "--json")
+        # create a rewind checkpoint AFTER the snapshot without changing the file (git stays clean)
+        time.sleep(0.02)
+        self.rewind("save", str(self.work / "a.txt"), "-m", "after snapshot")
+        ctx = self.evolve_json("_context", "--session", "ses_rw2", "--mode", "first", "--query", "rw")
+        self.assertTrue(ctx["attached"])
+        self.assertEqual(ctx["trust"]["level"], "low")
+        self.assertTrue(ctx["trust"]["drift"]["rewind"])
+        self.assertIn("rewind checkpoint", ctx["block"])
+        self.assertIn("Trust: low", ctx["block"])
+
+    def test_compaction_context_reinject_and_helpers(self) -> None:
+        # A session with no workstream and no data -> empty compaction context
+        empty = self.evolve_json("_context", "--session", "ses_none", "--mode", "compaction")
+        self.assertEqual(empty["block"], "")
+
+    def test_context_includes_understanding_if_present(self) -> None:
+        # Phase 2 tables exist in schema; verify context surfaces Shared Understanding rows when present.
+        conn = ev.connect()
+        ts = time.time()
+        with ev.write_txn(conn):
+            project = ev.ensure_project(conn, str(self.work), ts)
+            conn.execute(
+                "INSERT INTO project_understanding(project_id,vision,principles_json,priorities_json,current_focus,open_questions_json,version,updated_ts)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (project["id"], "Persistent memory for AI agents", json.dumps(["Local-first", "Minimal dependencies"]),
+                 json.dumps(["Reliability"]), "Memory retrieval quality",
+                 json.dumps([{"text": "How should experiences be validated?", "status": "open"}]), 1, ts),
+            )
+        conn.close()
+        self.evolve_json("decide", "Local-first cache", "--reason", "Avoid cloud dependency")
+        ctx = self.evolve_json("_context", "--session", "ses_u", "--mode", "first", "--query", "cache")
+        self.assertIn("Understanding: vision=Persistent memory for AI agents; principles=Local-first, Minimal dependencies", ctx["block"])
+        self.assertIn("Open questions: How should experiences be validated?", ctx["block"])
+        res = self.evolve_json("resume", "--session", "ses_u")
+        self.assertIsNotNone(res["understanding"])
+
+
+class SyncOutboxTests(EvolveTestBase):
+    def _enqueue(self, op_key: str, action: str, *, key: str, text: str | None, scope: str = "global",
+                 project_root: str | None = None, now: float | None = None) -> None:
+        conn = ev.connect()
+        desired = {"key": key, "scope": scope, "project_root": project_root, "text": text}
+        payload = {"lesson_id": 1, "key": key, "text": text, "scope": scope, "project_root": project_root}
+        with ev.write_txn(conn):
+            ev.enqueue_sync_op(conn, op_key, action, payload, desired, ts=now)
+        conn.close()
+
+    def _prefs(self) -> list[dict]:
+        data = json.loads(self.memo("pref", "list", "--json", "--cwd", str(self.work)).stdout)
+        return data["preferences"]
+
+    def test_global_pref_set_applied_idempotent_and_remove(self) -> None:
+        self._enqueue("lesson:1:pref_set:abc", "pref_set", key="evolve-test-rule", text="Always test changes.")
+        # enqueue same op_key again -> no duplicate
+        self._enqueue("lesson:1:pref_set:abc", "pref_set", key="evolve-test-rule", text="Always test changes.")
+        res = self.evolve_json("sync")
+        self.assertEqual(res["processed"], 1)
+        self.assertEqual(res["applied"], 1)
+        self.assertEqual(res["failed"], 0)
+        self.assertEqual(res["ops"][0]["status"], "applied")
+        prefs = [p for p in self._prefs() if p["key"] == "evolve-test-rule"]
+        self.assertEqual(len(prefs), 1)
+        self.assertEqual(prefs[0]["body"], "Always test changes.")
+        self.assertEqual(prefs[0]["scope"], "global")
+        # second sync: nothing pending
+        res2 = self.evolve_json("sync")
+        self.assertEqual(res2["processed"], 0)
+        self.assertEqual(len([p for p in self._prefs() if p["key"] == "evolve-test-rule"]), 1)
+        # check ok
+        chk = self.evolve_json("sync", "--check")
+        self.assertTrue(chk["ok"])
+        # remove via outbox
+        self._enqueue("lesson:1:pref_remove:def", "pref_remove", key="evolve-test-rule", text=None)
+        res3 = self.evolve_json("sync")
+        self.assertEqual(res3["applied"], 1)
+        self.assertEqual([p for p in self._prefs() if p["key"] == "evolve-test-rule"], [])
+        conn = self.db()
+        ops = {r["op_key"]: dict(r) for r in conn.execute("SELECT * FROM sync_operations").fetchall()}
+        conn.close()
+        self.assertEqual(ops["lesson:1:pref_set:abc"]["status"], "applied")
+        self.assertEqual(ops["lesson:1:pref_remove:def"]["status"], "applied")
+
+    def test_failure_backoff_and_retry(self) -> None:
+        self._enqueue("op:fail:1", "pref_set", key="evolve-retry", text="Retry rule")
+        missing = str(self.bin_dir / "does-not-exist")
+        cp = self.evolve("sync", "--json", env_extra={"MEMO_BIN": missing}, expect=1)
+        out = json.loads(cp.stdout)
+        self.assertEqual(out["failed"], 1)
+        self.assertEqual(out["ops"][0]["status"], "failed")
+        conn = self.db()
+        row = conn.execute("SELECT * FROM sync_operations WHERE op_key='op:fail:1'").fetchone()
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["attempts"], 1)
+        self.assertIsNotNone(row["next_retry_ts"])
+        self.assertIsNotNone(row["last_error"])
+        conn.close()
+        # without --force the failed op is skipped while within backoff
+        skipped = self.evolve_json("sync")
+        self.assertEqual(skipped["processed"], 0)
+        self.assertEqual(skipped["skipped"], 1)
+        # after restoring memo, --force applies it
+        applied = self.evolve_json("sync", "--force")
+        self.assertEqual(applied["applied"], 1)
+        conn = self.db()
+        row = conn.execute("SELECT * FROM sync_operations WHERE op_key='op:fail:1'").fetchone()
+        self.assertEqual(row["status"], "applied")
+        self.assertEqual(row["attempts"], 2)
+        self.assertIsNone(row["last_error"])
+        conn.close()
+        self.assertTrue(any(p["key"] == "evolve-retry" for p in self._prefs()))
+
+    def test_reconciler_after_crash_and_missing_pref_remove(self) -> None:
+        # Simulate crash after memo write but before Evolve ack: memo already has the desired text.
+        self.memo("pref", "set", "evolve-reconciled", "Desired text", "--json")
+        self._enqueue("op:reconcile:1", "pref_set", key="evolve-reconciled", text="Desired text")
+        res = self.evolve_json("sync")
+        self.assertEqual(res["reconciled"], 1)
+        self.assertEqual(res["applied"], 0)
+        conn = self.db()
+        row = conn.execute("SELECT * FROM sync_operations WHERE op_key='op:reconcile:1'").fetchone()
+        self.assertEqual(row["status"], "reconciled")
+        self.assertIsNotNone(row["applied_ts"])
+        conn.close()
+        # pref_remove for a key that is already absent -> reconciled, no error
+        self._enqueue("op:reconcile:remove", "pref_remove", key="evolve-not-there", text=None)
+        res2 = self.evolve_json("sync")
+        self.assertEqual(res2["reconciled"], 1)
+        self.assertEqual(res2["failed"], 0)
+        # drift check detects manual divergence
+        self.memo("pref", "set", "evolve-reconciled", "Changed manually", "--json")
+        chk = self.evolve("sync", "--check", "--json", expect=1)
+        self.assertFalse(json.loads(chk.stdout)["ok"])
+        self.assertTrue(any(d["op_key"] == "op:reconcile:1" for d in json.loads(chk.stdout)["drift"]))
+
+    def test_project_scoped_pref_and_pref_remove_idempotence(self) -> None:
+        root = str(self.work)
+        self._enqueue("op:project:set", "pref_set", key="evolve-project-rule", text="Use local branch rules",
+                      scope="project", project_root=root)
+        res = self.evolve_json("sync")
+        self.assertEqual(res["applied"], 1)
+        self.memo("pref", "set", "evolve-other-project", "Other rule", "--project", "--cwd", str(self.work), "--json")
+        # ensure memo pref matches desired before deleting (reconcile check)
+        self.memo("pref", "remove", "evolve-other-project", "--scope", "project", "--cwd", root, "--json")
+        self._enqueue("op:project:remove", "pref_remove", key="evolve-project-rule", text=None,
+                      scope="project", project_root=root)
+        res2 = self.evolve_json("sync")
+        self.assertEqual(res2["applied"], 1)
+        # verify project pref gone and global untouched
+        proj_prefs = [p for p in self._prefs() if p["key"] == "evolve-project-rule"]
+        self.assertEqual(proj_prefs, [])
+        # simulate race: key disappears between reconcile check and CLI -> memo CLI "no active preference" is reconciled
+        conn = self.db()
+        with ev.write_txn(conn):
+            ev.enqueue_sync_op(conn, "op:project:remove-race", "pref_remove",
+                               {"key": "evolve-race", "scope": "global", "project_root": None},
+                               {"key": "evolve-race", "scope": "global", "project_root": None, "text": None})
+        conn.close()
+        # make the pre-list say it exists? simplest: monkeypatch not needed; missing key is already reconciled path
+        res3 = self.evolve_json("sync")
+        self.assertEqual(res3["reconciled"], 1)
+
+
+class IngestAndMaintenanceTests(EvolveTestBase):
+    def test_ingest_routes_streams_dedupes_and_redacts(self) -> None:
+        self.evolve_json("session", "update", "--session", "ses_ing", "--objective", "Ingest")
+        secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+        # need a session row for project linking; use session update already created it
+        lines = [
+            {"stream": "telemetry", "type": "user.message.excerpt", "ts": 1000.0, "session_id": "ses_ing",
+             "source_event_id": "t1", "payload": {"excerpt": f"password: {secret}", "chars": 10}},
+            {"stream": "evidence", "type": "rewind.undo", "ts": 1001.0, "session_id": "ses_ing",
+             "source_event_id": "e1", "payload": {"action": "undo", "token": secret, "paths": ["a.txt"]}},
+            {"stream": "telemetry", "type": "tool.completed", "ts": 1002.0, "session_id": "ses_ing",
+             "source_event_id": "t2", "payload": {"tool": "edit"}},
+        ]
+        payload = "\n".join(json.dumps(x) for x in lines) + "\n"
+        out = json.loads(self.evolve("_ingest", input_text=payload).stdout)
+        self.assertEqual(out, {"telemetry": 2, "evidence": 1, "dropped": 0})
+        # duplicate payload -> unique source_event_id prevents duplicates
+        out2 = json.loads(self.evolve("_ingest", input_text=payload).stdout)
+        self.assertEqual(out2, {"telemetry": 0, "evidence": 0, "dropped": 0})
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM telemetry WHERE session_id='ses_ing'").fetchone()["n"], 2)
+        ev_rows = conn.execute("SELECT * FROM events WHERE session_id='ses_ing'").fetchall()
+        self.assertEqual(len(ev_rows), 1)
+        self.assertEqual(ev_rows[0]["type"], "rewind.undo")
+        self.assertEqual(ev_rows[0]["project_id"] is not None, True)
+        joined = ev_rows[0]["payload_json"] + "".join(
+            r["payload_json"] for r in conn.execute("SELECT payload_json FROM telemetry WHERE session_id='ses_ing'").fetchall()
+        )
+        self.assertNotIn(secret, joined)
+        self.assertIn("[redacted]", joined)
+        conn.close()
+        # events CLI lists only evidence, never telemetry
+        evs = self.evolve_json("events", "--session", "ses_ing")
+        self.assertEqual([e["type"] for e in evs], ["rewind.undo"])
+        # invalid line is dropped without failing
+        bad = json.loads(self.evolve("_ingest", input_text="{not json}\n").stdout)
+        self.assertEqual(bad["dropped"], 1)
+
+    def test_prune_retention_and_snapshot_keep(self) -> None:
+        conn = ev.connect()
+        # settings: keep only 2 snapshots per session, short telemetry retention
+        with ev.write_txn(conn):
+            ev.set_setting(conn, "snapshot.keep_per_session", 2)
+            ev.set_setting(conn, "telemetry.retention_days", 14)
+            ev.set_setting(conn, "events.retention_days", 365)
+        conn.close()
+        # Create 4 distinct recent snapshots for one session via module API
+        base = time.time() - 10 * 86400
+        for i in range(4):
+            conn = ev.connect()
+            res = ev.write_snapshot(conn, "ses_prune", str(self.work), "manual", source="user",
+                                    digest={"messages": {"firstUser": f"task {i}"},
+                                            "todos": [{"content": f"item {i}", "status": "pending"}]},
+                                    ts=base + i)
+            self.assertIsNone(res["skipped"])
+            conn.close()
+        # telemetry old/new + events old/new directly
+        conn = ev.connect()
+        now = time.time()
+        with ev.write_txn(conn):
+            conn.execute("INSERT INTO telemetry(ts,session_id,type,payload_json) VALUES(?,?,?,?)",
+                         (now - 20 * 86400, "ses_prune", "tool.completed", "{}"))
+            conn.execute("INSERT INTO telemetry(ts,session_id,type,payload_json) VALUES(?,?,?,?)",
+                         (now, "ses_prune", "tool.completed", "{}"))
+            conn.execute("INSERT INTO events(ts,session_id,type,payload_json,created_ts) VALUES(?,?,?,?,?)",
+                         (now - 400 * 86400, "ses_prune", "rewind.undo", "{}", now - 400 * 86400))
+            conn.execute("INSERT INTO events(ts,session_id,type,payload_json,created_ts) VALUES(?,?,?,?,?)",
+                         (now, "ses_prune", "rewind.undo", "{}", now))
+        conn.close()
+        dry = self.evolve_json("prune", "--dry-run")
+        self.assertEqual(dry["snapshots_deleted"], 2)
+        self.assertEqual(dry["telemetry_deleted"], 1)
+        self.assertEqual(dry["events_deleted"], 1)
+        # dry run didn't delete
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots").fetchone()["n"], 4)
+        conn.close()
+        out = self.evolve_json("prune")
+        self.assertEqual(out["snapshots_deleted"], 2)
+        conn = self.db()
+        snaps = conn.execute("SELECT ts FROM session_snapshots WHERE session_id='ses_prune' ORDER BY ts DESC").fetchall()
+        self.assertEqual(len(snaps), 2)
+        # newest snapshot is always kept even though old
+        self.assertAlmostEqual(snaps[0]["ts"], base + 3, places=3)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM telemetry WHERE session_id='ses_prune' AND ts < ?",
+            (now - 15 * 86400,)
+        ).fetchone()["n"], 0)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM telemetry WHERE session_id='ses_prune' AND type='tool.completed'"
+        ).fetchone()["n"], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM events WHERE session_id='ses_prune'").fetchone()["n"], 1)
+        conn.close()
+
+    def test_forget_session_and_project_and_all(self) -> None:
+        self.evolve_json("workstream", "create", "WS", "--key", "ws", "--objective", "Work", "--session", "ses_f1")
+        self.evolve("snapshot", "--session", "ses_f1", "--json")
+        self.evolve_json("decide", "Keep this decision", "--reason", "Important")
+        self.evolve("_ingest", input_text=json.dumps({
+            "stream": "evidence", "type": "rewind.undo", "session_id": "ses_f1",
+            "source_event_id": "f1ev", "payload": {"action": "undo"}}) + "\n")
+        out = self.evolve_json("forget", "--session", "ses_f1")
+        self.assertGreater(out["forgot"]["sessions"], 0)
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM sessions WHERE id='ses_f1'").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots WHERE session_id='ses_f1'").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM events WHERE session_id='ses_f1'").fetchone()["n"], 0)
+        # project-scoped decisions are not removed by forgetting one session
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM decisions").fetchone()["n"], 1)
+        ws = conn.execute("SELECT * FROM workstreams WHERE key='ws'").fetchone()
+        self.assertIsNone(ws["last_snapshot_id"])
+        conn.close()
+        # forget project removes project data entirely
+        out2 = self.evolve_json("forget", "--project")
+        self.assertGreater(out2["forgot"]["decisions"], 0)
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM projects").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM workstreams").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM decisions").fetchone()["n"], 0)
+        # identity remains
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM identities").fetchone()["n"], 1)
+        conn.close()
+        # forget requires a selector
+        self.evolve("forget", expect=1)
+        # forget --all wipes and reseeds identity
+        self.evolve_json("forget", "--all")
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM identities WHERE identity_id='reio-primary'").fetchone()["n"], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM projects").fetchone()["n"], 0)
+        conn.close()
+
+    def test_export_import_roundtrip(self) -> None:
+        self.evolve_json("workstream", "create", "Export WS", "--key", "export-ws", "--objective", "Export me",
+                         "--session", "ses_ex")
+        self.evolve_json("session", "update", "--session", "ses_ex", "--objective", "Export objective",
+                         "--pending", "Pending item")
+        self.evolve("snapshot", "--session", "ses_ex", "--json")
+        self.evolve_json("decide", "Export decision", "--reason", "Reason", "--alt", "Alt")
+        self.evolve("_ingest", input_text=json.dumps({
+            "stream": "evidence", "type": "rewind.undo", "session_id": "ses_ex",
+            "source_event_id": "exp-ev", "payload": {"action": "undo"}}) + "\n")
+        export_file = Path(self.tmp.name) / "export.jsonl"
+        cp = self.evolve("export")
+        export_file.write_text(cp.stdout, encoding="utf-8")
+        # import into a fresh store
+        fresh_home = Path(self.tmp.name) / "fresh-home"
+        fresh_home.mkdir()
+        imp = self.evolve("import", str(export_file), "--json", env_extra={"EVOLVE_HOME": str(fresh_home)})
+        imp_data = json.loads(imp.stdout)
+        self.assertGreater(imp_data["imported"]["session_snapshots"], 0)
+        res = self.evolve_json("resume", "--workstream", "export-ws", env_extra={"EVOLVE_HOME": str(fresh_home)})
+        self.assertEqual(res["snapshot"]["objective"], "Export objective")
+        self.assertEqual(res["snapshot"]["state"]["pending"], ["Pending item"])
+        decs = self.evolve_json("decisions", env_extra={"EVOLVE_HOME": str(fresh_home)})
+        self.assertEqual([d["decision"] for d in decs], ["Export decision"])
+        evs = self.evolve_json("events", env_extra={"EVOLVE_HOME": str(fresh_home)})
+        ev_types = {e["type"] for e in evs}
+        self.assertIn("rewind.undo", ev_types)
+        self.assertIn("decision.recorded", ev_types)
+
+    def test_concurrent_snapshots_and_ingest(self) -> None:
+        def worker(i: int) -> int:
+            digest = self.digest(f"ses_c{i}", "idle", first_user=f"concurrent task {i}")
+            cp = subprocess.run(
+                [sys.executable, str(EVOLVE_PY), "_snapshot", "--source", "auto", "--trigger", "idle"],
+                cwd=str(self.work), input=json.dumps(digest), capture_output=True, text=True, env=self.env,
+            )
+            return cp.returncode
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            codes = list(pool.map(worker, range(6)))
+        self.assertTrue(all(c == 0 for c in codes), codes)
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots").fetchone()["n"], 6)
+        conn.close()
+
+    def test_sync_warning_in_context(self) -> None:
+        # pending sync operation shows a warning line in non-empty context
+        conn = ev.connect()
+        with ev.write_txn(conn):
+            ev.enqueue_sync_op(conn, "op:pending:ctx", "pref_set",
+                               {"key": "evolve-x", "text": "X", "scope": "global"},
+                               {"key": "evolve-x", "text": "X", "scope": "global", "project_root": None})
+        conn.close()
+        self.evolve_json("workstream", "create", "Ctx", "--key", "ctx", "--objective", "Ctx", "--session", "ses_ctx_sync")
+        out = self.evolve_json("_context", "--session", "ses_ctx_sync", "--mode", "first", "--query", "ctx")
+        self.assertIn("Sync pending: 1 memo operation(s) need 'evolve sync'.", out["block"])
+
+
+if __name__ == "__main__":
+    unittest.main()
