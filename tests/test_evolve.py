@@ -1051,5 +1051,426 @@ class IngestAndMaintenanceTests(EvolveTestBase):
         self.assertIn("Sync pending: 1 memo operation(s) need 'evolve sync'.", out["block"])
 
 
+class Phase2Tests(EvolveTestBase):
+    def _insert_lesson(self, conn: sqlite3.Connection, project_id: int, key: str, statement: str, ts: float,
+                       *, scope: str = "project", status: str = "confirmed",
+                       memo_key: str | None = None, memo_sync_state: str = "applied") -> int:
+        cur = conn.execute(
+            "INSERT INTO lessons(key,scope,project_id,statement,status,supporting_evidence,"
+            "contradicting_evidence,distinct_tasks,distinct_sessions,distinct_projects,user_confirmations,"
+            "first_seen_ts,last_seen_ts,confirmed_ts,memo_key,memo_sync_state,created_ts,updated_ts)"
+            " VALUES(?,?,?,?,?,0,0,0,0,0,0,?,?,?,?,?,?,?)",
+            (key, scope, project_id if scope == "project" else None, statement, status,
+             ts, ts, ts if status == "confirmed" else None,
+             memo_key or ("evolve-" + key), memo_sync_state, ts, ts),
+        )
+        lesson_id = int(cur.lastrowid)
+        conn.execute(
+            "INSERT INTO lesson_evidence(lesson_id,kind,effect,session_id,project_id,task_id,added_ts)"
+            " VALUES(?, 'user_confirmation', 'supports', ?, ?, ?, ?)",
+            (lesson_id, f"ses_{key}", project_id if scope == "project" else None, f"task_{key}", ts),
+        )
+        ev._recount_lesson(conn, lesson_id, ts)
+        return lesson_id
+
+    def _pref_body(self, key: str) -> str | None:
+        prefs = json.loads(self.memo("pref", "list", "--json", "--cwd", str(self.work)).stdout)["preferences"]
+        root = os.path.realpath(self.work)
+        for p in prefs:
+            if p.get("key") == key and (p.get("scope") == "global" or
+                                         os.path.realpath(str(p.get("project_root") or "")) == root):
+                return p.get("body")
+        return None
+
+    def test_identity_set_versions_export_and_validation(self) -> None:
+        show = self.evolve_json("identity", "show")
+        self.assertEqual(show["version"], 1)
+        out = self.evolve_json("identity", "set", "Evolve Prime", "--owner", "reio",
+                               "--property", "custom_flag=true", "--property", "note=hello",
+                               "--reason", "branding")
+        self.assertEqual(out["name"], "Evolve Prime")
+        self.assertEqual(out["version"], 2)
+        self.assertTrue(out["properties"]["custom_flag"])
+        self.assertEqual(out["properties"]["note"], "hello")
+        # unchanged identity set is rejected and must not bump the version
+        self.evolve("identity", "set", "Evolve Prime", "--owner", "reio",
+                    "--property", "custom_flag=true", "--property", "note=hello", expect=1)
+        self.assertEqual(self.evolve_json("identity", "show")["version"], 2)
+        # clearing a property bumps version again
+        out3 = self.evolve_json("identity", "set", "--clear-property", "note")
+        self.assertEqual(out3["version"], 3)
+        self.assertNotIn("note", out3["properties"])
+        self.assertTrue(out3["properties"]["custom_flag"])
+        # bad property syntax / name
+        self.evolve("identity", "set", "--property", "noequals", expect=1)
+        self.evolve("identity", "set", "--property", "Bad-Name=1", expect=1)
+        history = self.evolve_json("identity", "history")
+        self.assertEqual([v["version"] for v in history], [3, 2, 1])
+        self.assertEqual(history[0]["reason"], "identity set")
+        self.assertIn("identity", history[0]["profile"])
+        export = self.evolve_json("identity", "export")
+        self.assertEqual(export["schema"], "evolve.identity.v1")
+        self.assertEqual(export["identity"]["version"], 3)
+        self.assertEqual(len(export["versions"]), 3)
+        evs = self.evolve_json("events", "--type", "identity.updated")
+        self.assertEqual(len(evs), 2)
+        rb = self.evolve_json("rollback-profile", "1")
+        self.assertTrue(rb["ok"], rb)
+        self.assertEqual(rb["rolled_back_to"], 1)
+        self.assertEqual(rb["version"], 4)
+        self.assertEqual(rb["identity"]["name"], "Evolve")
+        self.assertEqual(rb["identity"]["version"], 4)
+        self.assertEqual(rb["identity"]["properties"], ev.DEFAULT_IDENTITY_PROPERTIES)
+        hist_after = self.evolve_json("identity", "history")
+        self.assertEqual(hist_after[0]["version"], 4)
+        self.assertEqual(hist_after[0]["reason"], "rollback to v1")
+        self.assertIn("identity", hist_after[0]["profile"])
+        rolled = self.evolve_json("events", "--type", "profile.rolled_back")
+        self.assertEqual(len(rolled), 1)
+        self.assertEqual(rolled[0]["payload"]["to_version"], 1)
+
+    def test_schema_v3_migration_enriches_initial_profile(self) -> None:
+        conn = ev.connect()
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        for table in ("feedback", "lessons", "lesson_evidence"):
+            self.assertIsNotNone(conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone())
+        self.assertEqual(json.loads(conn.execute(
+            "SELECT profile_json FROM identity_versions WHERE version=1"
+        ).fetchone()[0])["identity"]["name"], "Evolve")
+        # Simulate a pre-v3 database: drop the v3 tables, lower user_version and reset the v1 profile.
+        conn.execute("DROP TABLE lesson_evidence")
+        conn.execute("DROP TABLE lessons")
+        conn.execute("DROP TABLE feedback")
+        conn.execute("PRAGMA user_version=2")
+        conn.execute("UPDATE identity_versions SET profile_json='{\"rules\": []}' WHERE version=1")
+        conn.close()
+        conn2 = ev.connect()
+        self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], 3)
+        for table in ("feedback", "lessons", "lesson_evidence"):
+            self.assertIsNotNone(conn2.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone())
+        profile = json.loads(conn2.execute(
+            "SELECT profile_json FROM identity_versions WHERE version=1"
+        ).fetchone()[0])
+        self.assertEqual(profile["identity"]["name"], "Evolve")
+        self.assertEqual(profile["identity"]["properties"], ev.DEFAULT_IDENTITY_PROPERTIES)
+        self.assertEqual(profile["rules"], [])
+        conn2.close()
+
+    def test_understanding_cli_context_profile_history(self) -> None:
+        empty = self.evolve_json("understanding", "show", cwd=self.work)
+        self.assertIsNone(empty["understanding"])
+        set1 = self.evolve_json(
+            "understanding", "set",
+            "--vision", "Persistent memory for AI agents",
+            "--principle", "Local-first", "--principle", "Minimal dependencies",
+            "--priority", "Reliability", "--focus", "Memory retrieval quality",
+            "--question", "How should experiences be validated?",
+            "--reason", "initial", cwd=self.work,
+        )
+        self.assertEqual(set1["version"], 1)
+        u1 = set1["understanding"]
+        self.assertEqual(u1["vision"], "Persistent memory for AI agents")
+        self.assertEqual([x["text"] for x in u1["principles"]], ["Local-first", "Minimal dependencies"])
+        self.assertEqual(u1["principles"][0]["source"], "user")
+        self.assertEqual(u1["current_focus"], "Memory retrieval quality")
+        self.assertEqual([x["text"] for x in u1["open_questions"]], ["How should experiences be validated?"])
+        set2 = self.evolve_json("understanding", "set", "--vision", "Persistent shared memory",
+                                "--focus", "", cwd=self.work)
+        self.assertEqual(set2["version"], 2)
+        u2 = set2["understanding"]
+        self.assertEqual(u2["vision"], "Persistent shared memory")
+        self.assertIsNone(u2["current_focus"])
+        # unspecified fields preserved
+        self.assertEqual([x["text"] for x in u2["principles"]], ["Local-first", "Minimal dependencies"])
+        self.assertEqual([x["text"] for x in u2["open_questions"]], ["How should experiences be validated?"])
+        shown = self.evolve_json("understanding", "show", "--history", cwd=self.work)
+        self.assertEqual(len(shown["history"]), 2)
+        self.assertEqual(shown["history"][0]["version"], 1)
+        self.assertEqual(shown["history"][1]["snapshot"]["vision"], "Persistent shared memory")
+        self.evolve("understanding", "set", cwd=self.work, expect=1)
+        # context includes Understanding and open questions without other state
+        ctx = self.evolve_json("_context", "--session", "ses_understanding", "--mode", "first", "--query", "memory")
+        self.assertIn("Understanding: vision=Persistent shared memory; principles=Local-first, Minimal dependencies; "
+                      "priorities=Reliability", ctx["block"])
+        self.assertIn("Open questions: How should experiences be validated?", ctx["block"])
+        prof = self.evolve_json("profile", cwd=self.work)
+        self.assertEqual(prof["understanding"]["version"], 2)
+        self.assertEqual(prof["identity"]["identity_id"], "reio-primary")
+        self.assertEqual(prof["preferences"]["source"], "memo")
+        self.assertEqual(prof["preferences"]["preferences"], [])
+        self.assertTrue(prof["learning_enabled"])
+        evs = self.evolve_json("events", "--type", "understanding.updated")
+        self.assertEqual(len(evs), 2)
+        # profile must stay usable when memo is unavailable, reporting the error honestly.
+        missing = str(self.bin_dir / "no-such-memo")
+        prof_fail = self.evolve_json("profile", cwd=self.work, env_extra={"MEMO_BIN": missing})
+        self.assertEqual(prof_fail["preferences"]["source"], "memo")
+        self.assertIn("error", prof_fail["preferences"])
+        self.assertNotIn("preferences", prof_fail["preferences"])
+        human = self.evolve("profile", cwd=self.work, env_extra={"MEMO_BIN": missing})
+        self.assertIn("Memo preferences: unavailable", human.stdout)
+
+    def test_learning_and_disable_project_gate_context_snapshot_compaction_ingest(self) -> None:
+        self.evolve_json("workstream", "create", "Gate WS", "--key", "gate",
+                         "--objective", "Gate work", "--session", "ses_gate")
+        base = self.evolve_json("_context", "--session", "ses_base", "--mode", "first", "--query", "gate")
+        self.assertTrue(base["attached"])
+        self.assertIn("Workstream: gate", base["block"])
+        # learning on/off
+        self.assertEqual(self.evolve_json("learning", "off")["learning_enabled"], False)
+        self.assertEqual(self.evolve_json("status")["learning_enabled"], False)
+        self.assertEqual(self.evolve_json("learning", "on")["learning_enabled"], True)
+        # disable project
+        dis = self.evolve_json("disable", "--project")
+        self.assertTrue(dis["disabled"])
+        self.assertTrue(dis["project_disabled"])
+        self.assertTrue(self.evolve_json("status")["project_disabled"])
+        # context is skipped and does not create session/telemetry
+        ctx = self.evolve_json("_context", "--session", "ses_disabled", "--mode", "first", "--query", "gate")
+        self.assertEqual(ctx["block"], "")
+        self.assertTrue(ctx.get("disabled"))
+        conn = self.db()
+        self.assertIsNone(conn.execute("SELECT id FROM sessions WHERE id='ses_disabled'").fetchone())
+        tel_before = conn.execute("SELECT COUNT(*) AS n FROM telemetry").fetchone()["n"]
+        conn.close()
+        # snapshots skipped (plugin and manual CLI)
+        digest = self.digest("ses_disabled", "execution", first_user="should not persist")
+        snap_out = self.plugin_snapshot(digest)
+        self.assertEqual(snap_out["skipped"], "disabled")
+        self.assertIsNone(snap_out["snapshot_id"])
+        manual = self.evolve_json("snapshot", "--session", "ses_disabled")
+        self.assertEqual(manual["skipped"], "disabled")
+        manual_h = self.evolve("snapshot", "--session", "ses_disabled")
+        self.assertIn("tracking disabled", manual_h.stdout)
+        # compaction state empty
+        self.assertEqual(self.evolve("_compaction_state", "--session", "ses_gate").stdout.strip(), "")
+        self.assertIsNone(self.db().execute("SELECT id FROM session_snapshots WHERE session_id='ses_disabled'").fetchone())
+        # ingest drops telemetry and evidence for a disabled project
+        lines = [
+            {"stream": "telemetry", "type": "tool.completed", "session_id": "ses_gate",
+             "source_event_id": "dis_t1", "payload": {"tool": "edit"}},
+            {"stream": "evidence", "type": "rewind.undo", "session_id": "ses_gate",
+             "source_event_id": "dis_e1", "payload": {"action": "undo"}},
+        ]
+        ing = json.loads(self.evolve("_ingest", input_text="\n".join(json.dumps(x) for x in lines)).stdout)
+        self.assertEqual(ing, {"telemetry": 0, "evidence": 0, "dropped": 0})
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM telemetry").fetchone()["n"], tel_before)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM events WHERE source_event_id='dis_e1'").fetchone()["n"], 0)
+        conn.close()
+        # enable project restores context and snapshots
+        en = self.evolve_json("enable", "--project")
+        self.assertFalse(en["project_disabled"])
+        after = self.evolve_json("_context", "--session", "ses_after", "--mode", "first", "--query", "gate")
+        self.assertTrue(after["attached"])
+        self.assertIn("Workstream: gate", after["block"])
+        snap_ok = self.plugin_snapshot(self.digest("ses_after", "execution", first_user="after enable"))
+        self.assertIsNone(snap_ok["skipped"])
+        self.assertGreater(snap_ok["snapshot_id"], 0)
+        # global disable/enable in a separate project root (no project-level override)
+        other = self.root / "other-work"
+        other.mkdir()
+        gd = self.evolve_json("disable", cwd=other)
+        self.assertEqual(gd["scope"], "global")
+        self.assertTrue(self.evolve_json("status", cwd=other)["project_disabled"])
+        self.evolve_json("enable", cwd=other)
+        self.assertFalse(self.evolve_json("status", cwd=other)["project_disabled"])
+
+    def test_rollback_profile_restores_rules_through_memo_outbox(self) -> None:
+        conn = ev.connect()
+        root = str(self.work)
+        ts0 = time.time() - 500
+        with ev.write_txn(conn):
+            project = ev.ensure_project(conn, root, ts0)
+            pid = int(project["id"])
+            l1 = self._insert_lesson(conn, pid, "coding.rule-one", "Rule one", ts0 + 1,
+                                     memo_key="evolve-coding.rule-one")
+            self.assertEqual(ev._snapshot_identity_version(conn, "lesson confirmed", ts=ts0 + 2), 2)
+            l2 = self._insert_lesson(conn, pid, "coding.rule-two", "Rule two", ts0 + 3,
+                                     memo_key="evolve-coding.rule-two")
+            self.assertEqual(ev._snapshot_identity_version(conn, "lesson confirmed", ts=ts0 + 4), 3)
+            conn.execute("UPDATE lessons SET statement=? WHERE id=?", ("Rule one updated", l1))
+            self.assertEqual(ev._snapshot_identity_version(conn, "lesson updated", ts=ts0 + 5), 4)
+        conn.close()
+        # Current memo state matches v4.
+        self.memo("pref", "set", "evolve-coding.rule-one", "Rule one updated", "--project",
+                  "--cwd", root, "--json")
+        self.memo("pref", "set", "evolve-coding.rule-two", "Rule two", "--project",
+                  "--cwd", root, "--json")
+        # Roll back to v3: Rule one's statement is restored; Rule two unchanged; no ops needed for it.
+        rb = self.evolve_json("rollback-profile", "3", cwd=self.work)
+        self.assertTrue(rb["ok"], rb)
+        self.assertEqual(rb["version"], 5)
+        self.assertEqual(rb["rolled_back_to"], 3)
+        self.assertEqual(rb["restored"], [l1])
+        self.assertEqual(rb["reverted"], [])
+        self.assertEqual(self._pref_body("evolve-coding.rule-one"), "Rule one")
+        self.assertEqual(self._pref_body("evolve-coding.rule-two"), "Rule two")
+        conn = self.db()
+        lrow = conn.execute("SELECT * FROM lessons WHERE id=?", (l1,)).fetchone()
+        self.assertEqual(lrow["statement"], "Rule one")
+        self.assertEqual(lrow["status"], "confirmed")
+        self.assertEqual(lrow["memo_sync_state"], "applied")
+        self.assertEqual(conn.execute("SELECT MAX(version) AS v FROM identity_versions").fetchone()["v"], 5)
+        self.assertIn("rollback to v3", conn.execute("SELECT reason FROM identity_versions WHERE version=5").fetchone()["reason"])
+        self.assertGreaterEqual(conn.execute("SELECT COUNT(*) AS n FROM events WHERE type='profile.rolled_back'").fetchone()["n"], 1)
+        conn.close()
+        # Roll back further to v2: Rule two existed only in v3 -> candidate + memo pref removed.
+        rb2 = self.evolve_json("rollback-profile", "2", cwd=self.work)
+        self.assertTrue(rb2["ok"], rb2)
+        self.assertEqual(rb2["version"], 6)
+        self.assertEqual(rb2["reverted"], [l2])
+        self.assertEqual(rb2["restored"], [])
+        self.assertEqual(self._pref_body("evolve-coding.rule-one"), "Rule one")
+        self.assertIsNone(self._pref_body("evolve-coding.rule-two"))
+        conn = self.db()
+        l2row = conn.execute("SELECT * FROM lessons WHERE id=?", (l2,)).fetchone()
+        self.assertEqual(l2row["status"], "candidate")
+        self.assertIsNone(l2row["memo_key"])
+        self.assertEqual(l2row["memo_sync_state"], "applied")
+        conn.close()
+        # Unknown version is an error.
+        self.evolve("rollback-profile", "999", expect=1)
+
+    def test_rollback_profile_sync_failure_and_recovery(self) -> None:
+        conn = ev.connect()
+        root = str(self.work)
+        ts0 = time.time() - 100
+        with ev.write_txn(conn):
+            project = ev.ensure_project(conn, root, ts0)
+            pid = int(project["id"])
+            lid = self._insert_lesson(conn, pid, "coding.fail-rule", "Old rule", ts0 + 1,
+                                      memo_key="evolve-coding.fail-rule")
+            self.assertEqual(ev._snapshot_identity_version(conn, "lesson confirmed", ts=ts0 + 2), 2)
+            conn.execute("UPDATE lessons SET statement=? WHERE id=?", ("New rule", lid))
+            self.assertEqual(ev._snapshot_identity_version(conn, "lesson updated", ts=ts0 + 3), 3)
+        conn.close()
+        self.memo("pref", "set", "evolve-coding.fail-rule", "New rule", "--project",
+                  "--cwd", root, "--json")
+        missing = str(self.bin_dir / "no-such-memo")
+        cp = self.evolve("rollback-profile", "2", "--json", cwd=self.work,
+                         env_extra={"MEMO_BIN": missing}, expect=1)
+        res = json.loads(cp.stdout)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["sync"]["failed"], 1)
+        self.assertEqual(res["version"], 4)
+        conn = self.db()
+        row = conn.execute("SELECT statement, status, memo_sync_state FROM lessons WHERE id=?", (lid,)).fetchone()
+        self.assertEqual(row["statement"], "Old rule")
+        self.assertEqual(row["memo_sync_state"], "failed")
+        op = conn.execute("SELECT status FROM sync_operations ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(op["status"], "failed")
+        conn.close()
+        # Retry with working memo -> applied and lesson state updated.
+        applied = self.evolve_json("sync", "--force", cwd=self.work)
+        self.assertEqual(applied["applied"], 1)
+        self.assertEqual(self._pref_body("evolve-coding.fail-rule"), "Old rule")
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT memo_sync_state FROM lessons WHERE id=?", (lid,)).fetchone()["memo_sync_state"],
+                         "applied")
+        conn.close()
+
+    def test_forget_cleans_lessons_feedback_and_recounts(self) -> None:
+        conn = ev.connect()
+        root = str(self.work)
+        now = time.time() - 50
+        with ev.write_txn(conn):
+            project = ev.ensure_project(conn, root, now)
+            pid = int(project["id"])
+            cur = conn.execute(
+                "INSERT INTO feedback(ts,session_id,project_id,source,category,signal,reason,summary,created_ts)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (now, "ses_fb1", pid, "agent", "coding", "negative", "too-complex", "too complex", now),
+            )
+            fid = int(cur.lastrowid)
+            lid = self._insert_lesson(conn, pid, "coding.focus", "Focused changes", now,
+                                      memo_key="evolve-coding.focus")
+            # Replace the default user_confirmation evidence with two project evidences: one tied to ses_fb1.
+            conn.execute("DELETE FROM lesson_evidence WHERE lesson_id=?", (lid,))
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,feedback_id,effect,task_id,session_id,project_id,added_ts)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (lid, "feedback", fid, "supports", "task_a", "ses_fb1", pid, now),
+            )
+            eid = ev.insert_event(conn, "rewind.undo", {"action": "undo"}, session_id="ses_fb2",
+                                  project_id=pid, ts=now + 1)
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,event_id,effect,task_id,session_id,project_id,added_ts)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (lid, "event", eid, "supports", "task_b", "ses_fb2", pid, now + 1),
+            )
+            eid_fb1 = ev.insert_event(conn, "rewind.undo", {"action": "restore"}, session_id="ses_fb1",
+                                      project_id=pid, ts=now + 2)
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,event_id,effect,task_id,session_id,project_id,added_ts)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (lid, "event", eid_fb1, "supports", "task_c", None, pid, now + 2),
+            )
+            ev._recount_lesson(conn, lid, now + 3)
+            row = conn.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+            self.assertEqual((row["supporting_evidence"], row["distinct_tasks"], row["distinct_sessions"]), (3, 3, 2))
+        conn.close()
+        out = self.evolve_json("forget", "--session", "ses_fb1", cwd=self.work)
+        self.assertGreaterEqual(out["forgot"].get("feedback", 0), 1)
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM feedback WHERE session_id='ses_fb1'").fetchone()["n"], 0)
+        row = conn.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+        self.assertEqual(row["supporting_evidence"], 1)
+        self.assertEqual(row["distinct_tasks"], 1)
+        self.assertEqual(row["distinct_sessions"], 1)
+        conn.close()
+        # Project forget removes the rest of the lessons too.
+        pout = self.evolve_json("forget", "--project", cwd=self.work)
+        self.assertGreaterEqual(pout["forgot"].get("lessons", 0), 1)
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lessons WHERE project_id=?", (pid,)).fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lesson_evidence").fetchone()["n"], 0)
+        conn.close()
+
+    def test_export_import_phase2_tables(self) -> None:
+        self.evolve_json("understanding", "set", "--vision", "Export vision",
+                         "--principle", "Local-first", cwd=self.work)
+        conn = ev.connect()
+        now = time.time() - 20
+        with ev.write_txn(conn):
+            project = ev.ensure_project(conn, str(self.work), now)
+            pid = int(project["id"])
+            lid = self._insert_lesson(conn, pid, "coding.export", "Export rule", now,
+                                      memo_key="evolve-coding.export")
+            cur = conn.execute(
+                "INSERT INTO feedback(ts,session_id,project_id,source,category,signal,reason,summary,created_ts)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (now, "ses_exp_fb", pid, "agent", "coding", "negative", "reason", "summary", now),
+            )
+            fid = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO lesson_evidence(lesson_id,kind,feedback_id,effect,task_id,session_id,project_id,added_ts)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (lid, "feedback", fid, "supports", "task_exp", "ses_exp_fb", pid, now),
+            )
+            ev._recount_lesson(conn, lid, now)
+        conn.close()
+        file_path = self.root / "phase2-export.jsonl"
+        cp = self.evolve("export", cwd=self.work)
+        file_path.write_text(cp.stdout, encoding="utf-8")
+        fresh = self.root / "fresh-phase2"
+        fresh.mkdir()
+        self.evolve("import", str(file_path), "--json", env_extra={"EVOLVE_HOME": str(fresh)})
+        conn2 = sqlite3.connect(str(fresh / "evolve.db"))
+        conn2.row_factory = sqlite3.Row
+        self.assertEqual(conn2.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"], 1)
+        self.assertEqual(conn2.execute("SELECT COUNT(*) AS n FROM feedback").fetchone()["n"], 1)
+        self.assertEqual(conn2.execute("SELECT COUNT(*) AS n FROM lesson_evidence").fetchone()["n"], 2)
+        self.assertEqual(conn2.execute("SELECT vision FROM project_understanding").fetchone()["vision"], "Export vision")
+        conn2.close()
+        prof = self.evolve_json("profile", cwd=self.work, env_extra={"EVOLVE_HOME": str(fresh)})
+        self.assertEqual(len(prof["lessons"]["confirmed"]), 1)
+        self.assertEqual(prof["understanding"]["vision"], "Export vision")
+
+
 if __name__ == "__main__":
     unittest.main()

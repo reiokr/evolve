@@ -378,6 +378,84 @@ CREATE TABLE IF NOT EXISTS decisions (
 CREATE INDEX IF NOT EXISTS idx_decisions_project_status
     ON decisions(project_id, status, updated_ts DESC);
 
+CREATE TABLE IF NOT EXISTS feedback (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts                  REAL NOT NULL,
+    session_id          TEXT,
+    project_id          INTEGER,
+    workstream_id       INTEGER,
+    task_id             TEXT,
+    user_message_id     TEXT,
+    target_event_id     INTEGER,
+    source              TEXT NOT NULL CHECK (source IN ('auto','agent','user')),
+    category            TEXT NOT NULL,
+    signal              TEXT NOT NULL CHECK (signal IN ('positive','negative','neutral')),
+    reason              TEXT NOT NULL,
+    summary             TEXT,
+    excerpt             TEXT,
+    requires_validation INTEGER NOT NULL DEFAULT 1,
+    created_ts          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_session_ts ON feedback(session_id, ts);
+CREATE INDEX IF NOT EXISTS idx_feedback_project_ts ON feedback(project_id, ts);
+
+CREATE TABLE IF NOT EXISTS lessons (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    key                     TEXT NOT NULL,
+    scope                   TEXT NOT NULL CHECK (scope IN ('global','project')),
+    project_id              INTEGER,
+    statement               TEXT NOT NULL,
+    status                  TEXT NOT NULL DEFAULT 'candidate'
+                            CHECK (status IN ('candidate','confirmed','rejected','superseded','disputed')),
+    supporting_evidence     INTEGER NOT NULL DEFAULT 0,
+    contradicting_evidence  INTEGER NOT NULL DEFAULT 0,
+    distinct_tasks          INTEGER NOT NULL DEFAULT 0,
+    distinct_sessions       INTEGER NOT NULL DEFAULT 0,
+    distinct_projects       INTEGER NOT NULL DEFAULT 0,
+    user_confirmations      INTEGER NOT NULL DEFAULT 0,
+    first_seen_ts           REAL NOT NULL,
+    last_seen_ts            REAL NOT NULL,
+    last_validated_ts       REAL,
+    confirmed_ts            REAL,
+    rejected_ts             REAL,
+    reject_reason           TEXT,
+    memo_key                TEXT,
+    memo_id                 INTEGER,
+    memo_sync_state         TEXT NOT NULL DEFAULT 'none'
+                            CHECK (memo_sync_state IN ('none','pending','applied','failed','reconciled')),
+    created_ts              REAL NOT NULL,
+    updated_ts              REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lessons_active_global
+    ON lessons(key) WHERE scope='global' AND status IN ('candidate','confirmed','disputed');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lessons_active_project
+    ON lessons(project_id, key) WHERE scope='project' AND status IN ('candidate','confirmed','disputed');
+CREATE INDEX IF NOT EXISTS idx_lessons_key_scope ON lessons(key, scope, project_id);
+
+CREATE TABLE IF NOT EXISTS lesson_evidence (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    lesson_id       INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    kind            TEXT NOT NULL CHECK (kind IN ('feedback','event','user_confirmation')),
+    feedback_id     INTEGER REFERENCES feedback(id) ON DELETE CASCADE,
+    event_id        INTEGER,
+    effect          TEXT NOT NULL CHECK (effect IN ('supports','contradicts','neutral')),
+    task_id         TEXT,
+    session_id      TEXT,
+    project_id      INTEGER,
+    note            TEXT,
+    added_ts        REAL NOT NULL,
+    CHECK ((kind='feedback' AND feedback_id IS NOT NULL)
+        OR (kind='event' AND event_id IS NOT NULL)
+        OR (kind='user_confirmation'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_le_feedback
+    ON lesson_evidence(lesson_id, feedback_id, effect) WHERE feedback_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_le_event
+    ON lesson_evidence(lesson_id, event_id, effect) WHERE event_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_le_confirmation
+    ON lesson_evidence(lesson_id) WHERE kind='user_confirmation';
+CREATE INDEX IF NOT EXISTS idx_le_lesson_effect ON lesson_evidence(lesson_id, effect);
+
 CREATE TABLE IF NOT EXISTS events (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     ts              REAL NOT NULL,
@@ -453,8 +531,9 @@ CREATE TABLE IF NOT EXISTS settings (
 
 _SCHEMA_OBJECTS = (
     "identities", "identity_versions", "projects", "workstreams", "sessions",
-    "session_snapshots", "decisions", "events", "telemetry", "sync_operations",
-    "project_understanding", "project_understanding_versions", "settings",
+    "session_snapshots", "decisions", "feedback", "lessons", "lesson_evidence",
+    "events", "telemetry", "sync_operations", "project_understanding",
+    "project_understanding_versions", "settings",
 )
 
 
@@ -477,7 +556,7 @@ def _schema_ready(conn: sqlite3.Connection) -> bool:
                            % ",".join("?" for _ in _SCHEMA_OBJECTS), _SCHEMA_OBJECTS).fetchone()
         if int(row["n"]) != len(_SCHEMA_OBJECTS):
             return False
-        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 2:
+        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 3:
             return False
         return not _missing_snapshot_columns(conn)
     except sqlite3.Error:
@@ -521,12 +600,42 @@ def _initialize_db(conn: sqlite3.Connection) -> None:
                     (PRIMARY_IDENTITY, "Evolve", "reio", 1,
                      json.dumps(DEFAULT_IDENTITY_PROPERTIES, ensure_ascii=False), ts, ts),
                 )
+                default_profile = {
+                    "identity": {
+                        "name": "Evolve", "owner": "reio",
+                        "properties": dict(DEFAULT_IDENTITY_PROPERTIES),
+                    },
+                    "rules": [],
+                }
                 conn.execute(
                     "INSERT OR IGNORE INTO identity_versions(identity_id,version,ts,reason,profile_json)"
                     " VALUES(?,?,?,?,?)",
-                    (PRIMARY_IDENTITY, 1, ts, "initial", json.dumps({"rules": []}, ensure_ascii=False)),
+                    (PRIMARY_IDENTITY, 1, ts, "initial",
+                     json.dumps(default_profile, ensure_ascii=False, separators=(",", ":"))),
                 )
-                conn.execute("PRAGMA user_version=2")
+                # v3: enrich pre-v3 initial profile with identity metadata (no user rules existed yet).
+                ident_row = conn.execute(
+                    "SELECT name, owner, properties_json FROM identities WHERE identity_id=?",
+                    (PRIMARY_IDENTITY,),
+                ).fetchone()
+                if ident_row is not None:
+                    legacy_profile = json.dumps({"rules": []}, ensure_ascii=False)
+                    enriched_profile = {
+                        "identity": {
+                            "name": ident_row["name"], "owner": ident_row["owner"],
+                            "properties": _loads_json(ident_row["properties_json"],
+                                                      dict(DEFAULT_IDENTITY_PROPERTIES)),
+                        },
+                        "rules": [],
+                    }
+                    conn.execute(
+                        "UPDATE identity_versions SET profile_json=?"
+                        " WHERE identity_id=? AND version=1 AND profile_json IN (?, ?, ?)",
+                        (json.dumps(enriched_profile, ensure_ascii=False, separators=(",", ":")),
+                         PRIMARY_IDENTITY, legacy_profile,
+                         json.dumps({"rules": []}), json.dumps({"rules": []}, ensure_ascii=False, separators=(",", ":"))),
+                    )
+                conn.execute("PRAGMA user_version=3")
                 return
             except sqlite3.OperationalError as exc:
                 msg = str(exc).lower()
@@ -979,6 +1088,43 @@ def sync_summary(conn: sqlite3.Connection) -> dict[str, int]:
     return counts
 
 
+def _apply_sync_local(conn: sqlite3.Connection, op: sqlite3.Row, payload: dict[str, Any],
+                      desired: dict[str, Any], status: str, ts: float) -> None:
+    """Reflect a sync result onto the local lesson row that enqueued this operation."""
+    try:
+        lesson_id = int(payload.get("lesson_id"))
+    except (TypeError, ValueError):
+        return
+    row = conn.execute("SELECT id FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if row is None:
+        return
+    action = op["action"]
+    key = desired.get("key") or payload.get("key")
+    if status in ("applied", "reconciled"):
+        if action == "pref_set":
+            conn.execute(
+                "UPDATE lessons SET memo_key=?, memo_sync_state=?, updated_ts=? WHERE id=?",
+                (key, status, ts, lesson_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE lessons SET memo_key=NULL, memo_id=NULL, memo_sync_state=?, updated_ts=? WHERE id=?",
+                (status, ts, lesson_id),
+            )
+    elif status == "failed":
+        if action == "pref_set":
+            conn.execute(
+                "UPDATE lessons SET memo_key=COALESCE(?, memo_key), memo_sync_state='failed', updated_ts=?"
+                " WHERE id=?",
+                (key, ts, lesson_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE lessons SET memo_sync_state='failed', updated_ts=? WHERE id=?",
+                (ts, lesson_id),
+            )
+
+
 def run_sync(conn: sqlite3.Connection, *, force: bool = False, check: bool = False,
              cwd: str | None = None, now: float | None = None) -> dict[str, Any]:
     """Process pending/failed memo ops idempotently and reconcile by reading memo state."""
@@ -1056,6 +1202,7 @@ def run_sync(conn: sqlite3.Connection, *, force: bool = False, check: bool = Fal
                     " WHERE id=?",
                     (attempts, err_msg, now + delay, now, op["id"]),
                 )
+                _apply_sync_local(conn, op, payload, desired, "failed", now)
             summary["failed"] += 1
             summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "failed",
                                    "attempts": attempts, "error": err_msg})
@@ -1069,6 +1216,7 @@ def run_sync(conn: sqlite3.Connection, *, force: bool = False, check: bool = Fal
                     " applied_ts=COALESCE(applied_ts,?), updated_ts=? WHERE id=?",
                     (attempts, now, now, op["id"]),
                 )
+                _apply_sync_local(conn, op, payload, desired, "reconciled", now)
             summary["reconciled"] += 1
             summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "reconciled", "attempts": attempts})
             continue
@@ -1083,6 +1231,7 @@ def run_sync(conn: sqlite3.Connection, *, force: bool = False, check: bool = Fal
                     " applied_ts=?, updated_ts=? WHERE id=?",
                     (attempts, now, now, op["id"]),
                 )
+                _apply_sync_local(conn, op, payload, desired, "applied", now)
             summary["applied"] += 1
             summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "applied", "attempts": attempts})
             continue
@@ -1095,6 +1244,7 @@ def run_sync(conn: sqlite3.Connection, *, force: bool = False, check: bool = Fal
                     " applied_ts=COALESCE(applied_ts,?), updated_ts=? WHERE id=?",
                     (attempts, now, now, op["id"]),
                 )
+                _apply_sync_local(conn, op, payload, desired, "reconciled", now)
             summary["reconciled"] += 1
             summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "reconciled", "attempts": attempts})
             continue
@@ -1107,6 +1257,7 @@ def run_sync(conn: sqlite3.Connection, *, force: bool = False, check: bool = Fal
                 " WHERE id=?",
                 (attempts, err_msg, now + delay, now, op["id"]),
             )
+            _apply_sync_local(conn, op, payload, desired, "failed", now)
         summary["failed"] += 1
         summary["ops"].append({"id": op["id"], "op_key": op["op_key"], "status": "failed",
                                "attempts": attempts, "error": err_msg})
@@ -1541,6 +1692,8 @@ def write_snapshot(conn: sqlite3.Connection, session_id: str, cwd: str | None, t
     digest = dict(digest or {})
     if note is not None:
         digest["note"] = note
+    if project_tracking_disabled(conn, resolve_project_root(cwd)):
+        return {"skipped": "disabled", "snapshot": None, "trigger": trigger}
     with write_txn(conn):
         project = ensure_project(conn, cwd, ts)
         existing = get_session(conn, session_id)
@@ -1870,6 +2023,16 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
         budget_i = DEFAULT_CONTEXT_BUDGET
     budget_i = max(MIN_CONTEXT_BUDGET, min(MAX_CONTEXT_BUDGET, budget_i))
     query_text = sanitize_text(query or "", 2000, collapse=True)
+    root = resolve_project_root(cwd)
+    if project_tracking_disabled(conn, root):
+        return {
+            "block": "", "chars": 0, "mode": mode, "budget": budget_i,
+            "session_id": session_id,
+            "project": {"id": None, "root": root, "name": os.path.basename(root) or root},
+            "workstream": None, "attached": False, "auto_attached": False,
+            "candidates": [], "snapshot": None, "trust": None, "decisions": [],
+            "items": [], "disabled": True,
+        }
 
     # Phase A: ensure project/session, maybe auto-attach workstream, commit.
     with write_txn(conn):
@@ -2178,6 +2341,8 @@ def build_compaction_state(conn: sqlite3.Connection, cwd: str, session_id: str,
         budget_i = max(100, min(2000, int(budget)))
     except Exception:
         budget_i = DEFAULT_COMPACTION_BUDGET
+    if project_tracking_disabled(conn, resolve_project_root(cwd)):
+        return ""
     sess = get_session(conn, session_id)
     project_row = find_project(conn, cwd)
     if project_row is None and sess is not None:
@@ -2269,6 +2434,223 @@ def insert_event(conn: sqlite3.Connection, event_type: str, payload: dict[str, A
     return int(cur.lastrowid) if cur.rowcount else None
 
 
+# --------------------------------------------------------------------------- phase 2 helpers
+
+
+def project_tracking_disabled(conn: sqlite3.Connection, root: str | None = None) -> bool:
+    root = root or resolve_project_root(None)
+    row = conn.execute(
+        "SELECT value_json FROM settings WHERE scope='project' AND scope_id=? AND key='project.disabled'",
+        (root,),
+    ).fetchone()
+    if row is not None:
+        return bool(_loads_json(row["value_json"], False))
+    return bool(get_setting(conn, "project.disabled", "global", "", False))
+
+
+def learning_enabled(conn: sqlite3.Connection) -> bool:
+    val = get_setting(conn, "learning.enabled", default=True)
+    return bool(True if val is None else val)
+
+
+def _recount_lesson(conn: sqlite3.Connection, lesson_id: int, ts: float | None = None) -> None:
+    lesson = conn.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if lesson is None:
+        return
+    rows = conn.execute(
+        "SELECT id, kind, effect, task_id, session_id, project_id, added_ts"
+        " FROM lesson_evidence WHERE lesson_id=?",
+        (lesson_id,),
+    ).fetchall()
+    support = [r for r in rows if r["effect"] == "supports"]
+    contra = [r for r in rows if r["effect"] == "contradicts"]
+    confirmations = [r for r in rows if r["kind"] == "user_confirmation"]
+    tasks = {str(r["task_id"] or r["session_id"] or f"ev{r['id']}") for r in support}
+    sessions = {r["session_id"] for r in support if r["session_id"]}
+    projects = {int(r["project_id"]) for r in support if r["project_id"] is not None}
+    validated = [
+        float(r["added_ts"]) for r in rows
+        if r["effect"] == "supports" or r["kind"] == "user_confirmation"
+    ]
+    last_validated = max(validated) if validated else lesson["last_validated_ts"]
+    ts = ts if ts is not None else now_ts()
+    conn.execute(
+        "UPDATE lessons SET supporting_evidence=?, contradicting_evidence=?, distinct_tasks=?,"
+        " distinct_sessions=?, distinct_projects=?, user_confirmations=?, last_validated_ts=?,"
+        " updated_ts=? WHERE id=?",
+        (len(support), len(contra), len(tasks), len(sessions), len(projects),
+         len(confirmations), last_validated, ts, lesson_id),
+    )
+
+
+def _identity_profile_payload(conn: sqlite3.Connection, ident: sqlite3.Row) -> dict[str, Any]:
+    props = _loads_json(ident["properties_json"], dict(DEFAULT_IDENTITY_PROPERTIES))
+    if not isinstance(props, dict):
+        props = dict(DEFAULT_IDENTITY_PROPERTIES)
+    rules: list[dict[str, Any]] = []
+    rows = conn.execute(
+        "SELECT id, key, scope, project_id, statement, memo_key FROM lessons"
+        " WHERE status IN ('confirmed','disputed') ORDER BY id"
+    ).fetchall()
+    for r in rows:
+        rules.append({
+            "lesson_id": int(r["id"]),
+            "key": r["key"],
+            "scope": r["scope"],
+            "project_id": r["project_id"],
+            "memo_key": r["memo_key"] or ("evolve-" + str(r["key"])),
+            "statement": r["statement"],
+        })
+    return {
+        "identity": {"name": ident["name"], "owner": ident["owner"], "properties": props},
+        "rules": rules,
+    }
+
+
+def _snapshot_identity_version(conn: sqlite3.Connection, reason: str, ts: float | None = None,
+                               profile: dict[str, Any] | None = None) -> int:
+    """Bump identity version and store a profile snapshot. Caller owns the transaction."""
+    ts = ts if ts is not None else now_ts()
+    ident = get_identity(conn)
+    max_row = conn.execute(
+        "SELECT COALESCE(MAX(version), 0) AS v FROM identity_versions WHERE identity_id=?",
+        (PRIMARY_IDENTITY,),
+    ).fetchone()
+    new_version = max(int(ident["version"]), int(max_row["v"])) + 1
+    profile_payload = profile if profile is not None else _identity_profile_payload(conn, ident)
+    conn.execute(
+        "UPDATE identities SET version=?, updated_ts=? WHERE identity_id=?",
+        (new_version, ts, PRIMARY_IDENTITY),
+    )
+    conn.execute(
+        "INSERT INTO identity_versions(identity_id,version,ts,reason,profile_json) VALUES(?,?,?,?,?)",
+        (PRIMARY_IDENTITY, new_version, ts, sanitize_text(reason, 200, collapse=True),
+         json.dumps(profile_payload, ensure_ascii=False, separators=(",", ":"))),
+    )
+    return new_version
+
+
+def _enqueue_lesson_pref_sync(conn: sqlite3.Connection, lesson: sqlite3.Row, action: str,
+                              ts: float, version_tag: int = 0, text: str | None = None) -> None:
+    lesson_id = int(lesson["id"])
+    key = lesson["memo_key"] or ("evolve-" + str(lesson["key"]))
+    scope = lesson["scope"]
+    project_root = None
+    if scope == "project":
+        project_row = None
+        if lesson["project_id"] is not None:
+            project_row = conn.execute("SELECT root FROM projects WHERE id=?",
+                                       (lesson["project_id"],)).fetchone()
+        project_root = project_row["root"] if project_row is not None else None
+        if not project_root:
+            raise EvolveError(f"cannot sync project-scoped lesson #{lesson_id}: project root missing")
+    if action == "pref_set":
+        text_value = text if text is not None else lesson["statement"]
+        desired = {"key": key, "scope": scope, "project_root": project_root, "text": text_value}
+        payload = {"lesson_id": lesson_id, "key": key, "text": text_value,
+                   "scope": scope, "project_root": project_root}
+        op_key = (f"lesson:{lesson_id}:pref_set:v{version_tag}:"
+                  f"{_sha256_text(_canonical_json(desired))}")
+        enqueue_sync_op(conn, op_key, "pref_set", payload, desired, ts=ts)
+        conn.execute(
+            "UPDATE lessons SET memo_key=?, memo_sync_state='pending', updated_ts=? WHERE id=?",
+            (key, ts, lesson_id),
+        )
+    elif action == "pref_remove":
+        desired = {"key": key, "scope": scope, "project_root": project_root, "text": None}
+        payload = {"lesson_id": lesson_id, "key": key, "text": None,
+                   "scope": scope, "project_root": project_root}
+        op_key = (f"lesson:{lesson_id}:pref_remove:v{version_tag}:"
+                  f"{_sha256_text(_canonical_json(desired))}")
+        enqueue_sync_op(conn, op_key, "pref_remove", payload, desired, ts=ts)
+        conn.execute("UPDATE lessons SET memo_sync_state='pending', updated_ts=? WHERE id=?",
+                     (ts, lesson_id))
+    else:
+        raise EvolveError(f"unsupported lesson sync action {action!r}")
+
+
+def _understanding_history(conn: sqlite3.Connection, project_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT version, ts, reason, snapshot_json FROM project_understanding_versions"
+        " WHERE project_id=? ORDER BY version",
+        (project_id,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            "version": int(r["version"]),
+            "ts": r["ts"],
+            "reason": r["reason"],
+            "snapshot": _loads_json(r["snapshot_json"], {}),
+        })
+    return out
+
+
+def _profile_payload(conn: sqlite3.Connection, cwd: str | None, now: float | None = None) -> dict[str, Any]:
+    root = resolve_project_root(cwd)
+    project = find_project(conn, cwd)
+    ident = get_identity(conn)
+    versions = conn.execute(
+        "SELECT version, ts, reason FROM identity_versions WHERE identity_id=? ORDER BY version DESC",
+        (PRIMARY_IDENTITY,),
+    ).fetchall()
+    project_id = int(project["id"]) if project is not None else None
+    understanding = _load_understanding(conn, project_id) if project_id is not None else None
+    confirmed: list[dict[str, Any]] = []
+    disputed: list[dict[str, Any]] = []
+    candidate_count = 0
+    if project_id is not None:
+        for r in conn.execute(
+            "SELECT id, key, statement, scope, project_id, status, memo_key, memo_sync_state,"
+            " supporting_evidence, contradicting_evidence, distinct_tasks, distinct_sessions,"
+            " distinct_projects, user_confirmations, last_validated_ts, updated_ts"
+            " FROM lessons WHERE (scope='global' OR project_id=?) AND status IN ('confirmed','disputed','candidate')"
+            " ORDER BY updated_ts DESC, id DESC",
+            (project_id,),
+        ).fetchall():
+            d = dict(r)
+            if d["status"] == "candidate":
+                candidate_count += 1
+            elif d["status"] == "disputed":
+                disputed.append(d)
+            else:
+                confirmed.append(d)
+    try:
+        prefs = _memo_pref_list(cwd or root)
+        preferences: dict[str, Any] = {"source": "memo", "preferences": prefs}
+    except EvolveError as exc:
+        preferences = {"source": "memo", "error": sanitize_text(str(exc), 300, collapse=True)}
+    active_decisions = 0
+    if project_id is not None:
+        active_decisions = int(conn.execute(
+            "SELECT COUNT(*) AS n FROM decisions WHERE project_id=? AND status='active'", (project_id,)
+        ).fetchone()["n"])
+    return {
+        "identity": identity_dict(ident),
+        "identity_versions": [
+            {"version": int(r["version"]), "ts": r["ts"], "reason": r["reason"]} for r in versions
+        ],
+        "project": ({"id": project_id, "root": project["root"], "name": project["name"]}
+                    if project is not None else
+                    {"id": None, "root": root, "name": os.path.basename(root) or root}),
+        "understanding": understanding,
+        "preferences": preferences,
+        "lessons": {
+            "confirmed": confirmed,
+            "disputed": disputed,
+            "candidate_count": candidate_count,
+        },
+        "active_decisions": active_decisions,
+        "sync": sync_summary(conn),
+        "learning_enabled": learning_enabled(conn),
+        "project_disabled": project_tracking_disabled(conn, root),
+        "counts": {
+            "feedback": int(conn.execute("SELECT COUNT(*) AS n FROM feedback").fetchone()["n"]),
+            "lessons": int(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"]),
+        },
+    }
+
+
 # --------------------------------------------------------------------------- CLI command implementations
 
 
@@ -2297,15 +2679,14 @@ def cmd_status(args: argparse.Namespace) -> int:
             "SELECT COUNT(*) AS n FROM decisions WHERE project_id=? AND status='active'", (project_id,)
         ).fetchone()["n"])
         understanding = _load_understanding(conn, project_id)
-        project_disabled = bool(get_setting(conn, "project.disabled", "project",
-                                            project_row["root"], False))
         snap_row = conn.execute(
             "SELECT * FROM session_snapshots WHERE project_id=? ORDER BY ts DESC, id DESC LIMIT 1",
             (project_id,),
         ).fetchone()
         if snap_row is not None:
             latest_snapshot = snapshot_dict(snap_row)
-    learning_enabled = bool(get_setting(conn, "learning.enabled", default=True))
+    project_disabled = project_tracking_disabled(conn, root)
+    learning_on = learning_enabled(conn)
     counts = {
         "sessions": int(conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"]),
         "snapshots": int(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots").fetchone()["n"]),
@@ -2327,7 +2708,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "active_decisions": active_decisions,
         "latest_snapshot": latest_snapshot,
         "understanding": understanding,
-        "learning_enabled": learning_enabled,
+        "learning_enabled": learning_on,
         "project_disabled": project_disabled,
         "sync": sync_summary(conn),
         "counts": counts,
@@ -2341,8 +2722,8 @@ def cmd_status(args: argparse.Namespace) -> int:
           f"telemetry={counts['telemetry']})")
     print(f"Project: {payload['project']['name']} ({payload['project']['root']})")
     if project_disabled:
-        print("Project tracking: disabled")
-    if learning_enabled is False:
+        print("Project tracking: disabled (run 'evolve enable --project')")
+    if learning_on is False:
         print("Learning: disabled")
     if workstreams:
         print("Workstreams:")
@@ -2774,19 +3155,469 @@ def cmd_session(args: argparse.Namespace) -> int:
     raise EvolveError(f"unknown session subcommand {sub!r}")
 
 
+def _identity_version_rows(conn: sqlite3.Connection, include_profile: bool = False) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT version, ts, reason, profile_json FROM identity_versions WHERE identity_id=?"
+        " ORDER BY version DESC",
+        (PRIMARY_IDENTITY,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item: dict[str, Any] = {"version": int(r["version"]), "ts": r["ts"], "reason": r["reason"]}
+        if include_profile:
+            item["profile"] = _loads_json(r["profile_json"], {})
+        out.append(item)
+    return out
+
+
+def _parse_property_value(raw: str) -> Any:
+    v = raw.strip()
+    if not v:
+        return ""
+    low = v.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        parsed = json.loads(v)
+    except Exception:
+        return sanitize_text(v, 200, collapse=True)
+    return _clean_payload_value(parsed)
+
+
 def cmd_identity(args: argparse.Namespace) -> int:
     conn = connect()
     sub = getattr(args, "identity_cmd", "show")
-    if sub != "show":
-        raise EvolveError(f"unknown identity subcommand {sub!r}")
-    ident = identity_dict(get_identity(conn))
+    if sub == "show":
+        ident = identity_dict(get_identity(conn))
+        if args.json:
+            json_dump(ident)
+        else:
+            print(f"{ident['name']} ({ident['identity_id']}) owner={ident['owner']} v{ident['version']}")
+            for k, v in ident["properties"].items():
+                print(f"  {k}: {v}")
+        return 0
+
+    if sub == "set":
+        now = now_ts()
+        with write_txn(conn):
+            ident = get_identity(conn)
+            name = (sanitize_text(args.name, 100, collapse=True)
+                    if isinstance(args.name, str) and args.name.strip() else ident["name"])
+            owner = (sanitize_text(args.owner, 100, collapse=True)
+                     if isinstance(args.owner, str) and args.owner.strip() else ident["owner"])
+            props = _loads_json(ident["properties_json"], dict(DEFAULT_IDENTITY_PROPERTIES))
+            if not isinstance(props, dict):
+                props = {}
+            changed = False
+            for item in args.property or []:
+                if "=" not in item:
+                    raise EvolveError("--property must be KEY=VALUE")
+                k, v = item.split("=", 1)
+                key_name = k.strip().lower()
+                if not re.match(r"^[a-z][a-z0-9_]{0,39}$", key_name):
+                    raise EvolveError(f"invalid property name {k!r}: use [a-z][a-z0-9_]{{0,39}}")
+                new_val = _parse_property_value(v)
+                if props.get(key_name) != new_val:
+                    props[key_name] = new_val
+                    changed = True
+            for k in args.clear_property or []:
+                key_name = str(k).strip().lower()
+                if not re.match(r"^[a-z][a-z0-9_]{0,39}$", key_name):
+                    raise EvolveError(f"invalid property name {k!r}")
+                if key_name in props:
+                    props.pop(key_name)
+                    changed = True
+            if name != ident["name"] or owner != ident["owner"]:
+                changed = True
+            if not changed:
+                raise EvolveError("identity set: nothing to change (provide a new name/owner or --property)")
+            conn.execute(
+                "UPDATE identities SET name=?, owner=?, properties_json=?, updated_ts=? WHERE identity_id=?",
+                (name, owner, json.dumps(props, ensure_ascii=False), now, PRIMARY_IDENTITY),
+            )
+            version = _snapshot_identity_version(conn, args.reason or "identity set", ts=now)
+            insert_event(conn, "identity.updated", {
+                "version": version, "name": name, "owner": owner, "properties": props,
+            }, ts=now)
+            ident_after = identity_dict(get_identity(conn))
+        if args.json:
+            json_dump(ident_after)
+        else:
+            print(f"{ident_after['name']} ({ident_after['identity_id']}) owner={ident_after['owner']} "
+                  f"v{ident_after['version']}")
+            for k, v in ident_after["properties"].items():
+                print(f"  {k}: {v}")
+        return 0
+
+    if sub == "export":
+        ident = identity_dict(get_identity(conn))
+        payload = {
+            "schema": "evolve.identity.v1",
+            "exported_ts": now_ts(),
+            "identity": ident,
+            "versions": _identity_version_rows(conn, include_profile=True),
+        }
+        json_dump(payload)
+        return 0
+
+    if sub == "history":
+        versions = _identity_version_rows(conn, include_profile=True)
+        if args.json:
+            json_dump(versions)
+        elif not versions:
+            print("no identity versions")
+        else:
+            for v in versions:
+                rules = (v.get("profile") or {}).get("rules") or []
+                print(f"v{v['version']}  {fmt_time(v['ts'])}  {v['reason']}  (rules={len(rules) if isinstance(rules, list) else 0})")
+        return 0
+
+    raise EvolveError(f"unknown identity subcommand {sub!r}")
+
+
+def cmd_rollback_profile(args: argparse.Namespace) -> int:
+    conn = connect()
+    now = now_ts()
+    target = conn.execute(
+        "SELECT * FROM identity_versions WHERE identity_id=? AND version=?",
+        (PRIMARY_IDENTITY, args.version),
+    ).fetchone()
+    if target is None:
+        raise EvolveError(f"identity version {args.version} not found")
+    target_profile = _loads_json(target["profile_json"], {})
+    if not isinstance(target_profile, dict):
+        target_profile = {}
+    raw_rules = target_profile.get("rules") if isinstance(target_profile.get("rules"), list) else []
+    target_rules = [r for r in raw_rules if isinstance(r, dict)]
+    target_by: dict[int, dict[str, Any]] = {}
+    for r in target_rules:
+        try:
+            lid = int(r.get("lesson_id"))
+        except (TypeError, ValueError):
+            continue
+        target_by[lid] = r
+    restored: list[int] = []
+    reverted: list[int] = []
+    old_version = 0
+    new_version = 0
+    with write_txn(conn):
+        ident = get_identity(conn)
+        old_version = int(ident["version"])
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM identity_versions WHERE identity_id=?",
+            (PRIMARY_IDENTITY,),
+        ).fetchone()
+        new_version = max(old_version, int(max_row["v"])) + 1
+        target_ident = target_profile.get("identity") if isinstance(target_profile.get("identity"), dict) else None
+        if target_ident is not None:
+            t_name = sanitize_text(target_ident.get("name") or ident["name"], 100, collapse=True) or ident["name"]
+            t_owner = sanitize_text(target_ident.get("owner") or ident["owner"], 100, collapse=True) or ident["owner"]
+            t_props = target_ident.get("properties")
+            if not isinstance(t_props, dict):
+                t_props = _loads_json(ident["properties_json"], dict(DEFAULT_IDENTITY_PROPERTIES))
+            conn.execute(
+                "UPDATE identities SET name=?, owner=?, properties_json=?, updated_ts=? WHERE identity_id=?",
+                (t_name, t_owner, json.dumps(t_props, ensure_ascii=False), now, PRIMARY_IDENTITY),
+            )
+        current_rows = conn.execute(
+            "SELECT * FROM lessons WHERE status IN ('confirmed','disputed') ORDER BY id"
+        ).fetchall()
+        current_by = {int(r["id"]): r for r in current_rows}
+        for lid in sorted(target_by):
+            trule = target_by[lid]
+            lrow = conn.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+            if lrow is None:
+                continue
+            t_statement = sanitize_text(trule.get("statement") or lrow["statement"], 1000, collapse=True) \
+                or lrow["statement"]
+            desired_key = trule.get("memo_key") or ("evolve-" + str(lrow["key"]))
+            needs = (
+                lrow["status"] not in ("confirmed", "disputed")
+                or lrow["statement"] != t_statement
+                or (lrow["memo_key"] or "") != desired_key
+            )
+            if not needs:
+                continue
+            conn.execute(
+                "UPDATE lessons SET status='confirmed', statement=?, memo_key=?,"
+                " confirmed_ts=COALESCE(confirmed_ts,?), rejected_ts=NULL, reject_reason=NULL,"
+                " updated_ts=? WHERE id=?",
+                (t_statement, desired_key, now, now, lid),
+            )
+            lrow = conn.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+            _enqueue_lesson_pref_sync(conn, lrow, "pref_set", now, version_tag=new_version, text=t_statement)
+            restored.append(lid)
+        for lid, lrow in current_by.items():
+            if lid in target_by:
+                continue
+            conn.execute(
+                "UPDATE lessons SET status='candidate', confirmed_ts=NULL, updated_ts=? WHERE id=?",
+                (now, lid),
+            )
+            lrow2 = conn.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+            _enqueue_lesson_pref_sync(conn, lrow2, "pref_remove", now, version_tag=new_version)
+            reverted.append(lid)
+        after_ident = get_identity(conn)
+        profile_payload = {
+            "identity": {
+                "name": after_ident["name"], "owner": after_ident["owner"],
+                "properties": _loads_json(after_ident["properties_json"], dict(DEFAULT_IDENTITY_PROPERTIES)),
+            },
+            "rules": target_rules,
+        }
+        conn.execute(
+            "UPDATE identities SET version=?, updated_ts=? WHERE identity_id=?",
+            (new_version, now, PRIMARY_IDENTITY),
+        )
+        conn.execute(
+            "INSERT INTO identity_versions(identity_id,version,ts,reason,profile_json) VALUES(?,?,?,?,?)",
+            (PRIMARY_IDENTITY, new_version, now, f"rollback to v{args.version}",
+             json.dumps(profile_payload, ensure_ascii=False, separators=(",", ":"))),
+        )
+        insert_event(conn, "profile.rolled_back", {
+            "from_version": old_version, "to_version": int(args.version),
+            "new_version": new_version, "restored": restored, "reverted": reverted,
+        }, ts=now)
+    sync_res = run_sync(conn, cwd=_cwd(args) if getattr(args, "cwd", None) else None)
+    payload = {
+        "identity": identity_dict(get_identity(conn)),
+        "version": new_version,
+        "rolled_back_to": int(args.version),
+        "restored": restored,
+        "reverted": reverted,
+        "sync": sync_res,
+        "ok": int(sync_res.get("failed", 0)) == 0,
+    }
     if args.json:
-        json_dump(ident)
+        json_dump(payload)
     else:
-        print(f"{ident['name']} ({ident['identity_id']}) owner={ident['owner']} v{ident['version']}")
-        for k, v in ident["properties"].items():
-            print(f"  {k}: {v}")
+        print(f"rolled back profile to v{args.version} as new v{new_version}: "
+              f"restored={len(restored)} reverted={len(reverted)}")
+        if sync_res.get("failed", 0):
+            print("memo sync failed for some operations; run 'evolve sync'")
+    return 0 if int(sync_res.get("failed", 0)) == 0 else 1
+
+
+def cmd_understanding(args: argparse.Namespace) -> int:
+    conn = connect()
+    sub = args.understanding_cmd
+    cwd = _cwd(args)
+    now = now_ts()
+    if sub == "show":
+        project = find_project(conn, cwd)
+        root = resolve_project_root(cwd)
+        project_id = int(project["id"]) if project is not None else None
+        understanding = _load_understanding(conn, project_id) if project_id is not None else None
+        history = _understanding_history(conn, project_id) if (args.history and project_id is not None) else []
+        payload = {
+            "project": ({"id": project_id, "root": project["root"], "name": project["name"]}
+                        if project is not None else
+                        {"id": None, "root": root, "name": os.path.basename(root) or root}),
+            "understanding": understanding,
+            "history": history,
+        }
+        if args.json:
+            json_dump(payload)
+        elif understanding is None:
+            print("no shared understanding set")
+        else:
+            print(f"Shared Understanding v{understanding['version']} (updated {fmt_time(understanding['updated_ts'])})")
+            if understanding.get("vision"):
+                print(f"Vision: {understanding['vision']}")
+            for key, label in (("principles", "Principles"), ("priorities", "Priorities")):
+                vals = []
+                for item in understanding.get(key) or []:
+                    text = item.get("text") if isinstance(item, dict) else str(item)
+                    if text:
+                        vals.append(_collapse(text))
+                if vals:
+                    print(f"{label}: " + "; ".join(vals))
+            if understanding.get("current_focus"):
+                print(f"Focus: {understanding['current_focus']}")
+            qs = []
+            for item in understanding.get("open_questions") or []:
+                text = item.get("text") if isinstance(item, dict) else str(item)
+                if text:
+                    qs.append(_collapse(text))
+            if qs:
+                print("Open questions: " + "; ".join(qs))
+            if history:
+                print("History:")
+                for h in history:
+                    print(f"  v{h['version']} {fmt_time(h['ts'])} {h['reason']}")
+        return 0
+
+    if sub == "set":
+        provided = any(x is not None for x in (
+            args.vision, args.focus, args.principle, args.priority, args.question,
+        ))
+        if not provided:
+            raise EvolveError("understanding set needs at least one field (vision/principles/priorities/focus/questions)")
+        with write_txn(conn):
+            project = ensure_project(conn, cwd, now)
+            project_id = int(project["id"])
+            old = _load_understanding(conn, project_id)
+            vision = old["vision"] if old else ""
+            principles = list(old["principles"]) if old else []
+            priorities = list(old["priorities"]) if old else []
+            focus = old["current_focus"] if old else None
+            questions = list(old["open_questions"]) if old else []
+            if args.vision is not None:
+                vision = sanitize_text(args.vision, 1000, collapse=True)
+            if args.focus is not None:
+                focus_val = sanitize_text(args.focus, 300, collapse=True)
+                focus = focus_val or None
+            if args.principle is not None:
+                vals = [sanitize_text(x, 300, collapse=True) for x in args.principle if str(x).strip()]
+                principles = [{"text": v, "source": "user", "added_ts": now} for v in vals]
+            if args.priority is not None:
+                vals = [sanitize_text(x, 300, collapse=True) for x in args.priority if str(x).strip()]
+                priorities = [{"text": v, "source": "user", "added_ts": now} for v in vals]
+            if args.question is not None:
+                vals = [sanitize_text(x, 300, collapse=True) for x in args.question if str(x).strip()]
+                questions = [{"id": i + 1, "text": v, "status": "open", "added_ts": now}
+                             for i, v in enumerate(vals)]
+            version = (int(old["version"]) + 1) if old else 1
+            conn.execute(
+                "INSERT INTO project_understanding(project_id,vision,principles_json,priorities_json,"
+                "current_focus,open_questions_json,version,updated_ts) VALUES(?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(project_id) DO UPDATE SET vision=excluded.vision,"
+                " principles_json=excluded.principles_json, priorities_json=excluded.priorities_json,"
+                " current_focus=excluded.current_focus, open_questions_json=excluded.open_questions_json,"
+                " version=excluded.version, updated_ts=excluded.updated_ts",
+                (project_id, vision, json.dumps(principles, ensure_ascii=False),
+                 json.dumps(priorities, ensure_ascii=False), focus,
+                 json.dumps(questions, ensure_ascii=False), version, now),
+            )
+            snapshot = {
+                "vision": vision, "principles": principles, "priorities": priorities,
+                "current_focus": focus, "open_questions": questions, "version": version,
+                "updated_ts": now,
+            }
+            conn.execute(
+                "INSERT INTO project_understanding_versions(project_id,version,ts,reason,snapshot_json)"
+                " VALUES(?,?,?,?,?)",
+                (project_id, version, now,
+                 sanitize_text(args.reason or "set understanding", 200, collapse=True),
+                 json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))),
+            )
+            insert_event(conn, "understanding.updated", {
+                "version": version, "vision": vision[:160], "principles": len(principles),
+                "priorities": len(priorities), "focus": focus, "questions": len(questions),
+            }, project_id=project_id, ts=now)
+            updated = _load_understanding(conn, project_id)
+        payload = {"project": {"id": project_id, "root": project["root"], "name": project["name"]},
+                   "understanding": updated, "version": updated["version"]}
+        if args.json:
+            json_dump(payload)
+        else:
+            print(f"saved Shared Understanding v{updated['version']} for {project['name']}")
+        return 0
+
+    if sub == "history":
+        project = find_project(conn, cwd)
+        history = _understanding_history(conn, int(project["id"])) if project is not None else []
+        if args.json:
+            json_dump(history)
+        elif not history:
+            print("no shared understanding history")
+        else:
+            for h in history:
+                print(f"v{h['version']}  {fmt_time(h['ts'])}  {h['reason']}")
+        return 0
+
+    raise EvolveError(f"unknown understanding subcommand {sub!r}")
+
+
+def cmd_profile(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    payload = _profile_payload(conn, cwd)
+    if args.json:
+        json_dump(payload)
+        return 0
+    ident = payload["identity"]
+    print(f"Identity: {ident['name']} v{ident['version']} ({ident['identity_id']}) owner={ident['owner']}")
+    for k, v in ident["properties"].items():
+        print(f"  {k}: {v}")
+    versions = payload["identity_versions"]
+    if versions:
+        latest = versions[0]
+        print(f"Profile versions: {len(versions)} (latest v{latest['version']}: {latest['reason']})")
+    prefs = payload["preferences"]
+    if prefs.get("error"):
+        print(f"Memo preferences: unavailable ({prefs['error']})")
+    else:
+        items = prefs.get("preferences") or []
+        print(f"Memo preferences: {len(items)}")
+        for p in items[:10]:
+            scope = p.get("scope", "?")
+            key = p.get("key") or "?"
+            print(f"  [{scope} key={key}] {_collapse(p.get('body', ''))}")
+    lessons = payload["lessons"]
+    print(f"Lessons: confirmed={len(lessons['confirmed'])} disputed={len(lessons['disputed'])} "
+          f"candidates={lessons['candidate_count']}")
+    for l in lessons["confirmed"]:
+        print(f"  #{l['id']} {l['key']}: {_collapse(l['statement'])}")
+    understanding = payload.get("understanding")
+    if understanding:
+        uline = _understanding_line(understanding)
+        if uline:
+            print(uline)
+    sync = payload["sync"]
+    print(f"Sync: pending={sync['pending']} failed={sync['failed']} applied={sync['applied']} "
+          f"reconciled={sync['reconciled']}")
+    print(f"Learning: {'on' if payload['learning_enabled'] else 'off'} | "
+          f"Project tracking: {'disabled' if payload['project_disabled'] else 'enabled'}")
     return 0
+
+
+def cmd_learning(args: argparse.Namespace) -> int:
+    conn = connect()
+    enabled = args.learning_cmd == "on"
+    with write_txn(conn):
+        set_setting(conn, "learning.enabled", enabled)
+    payload = {"learning_enabled": enabled}
+    if args.json:
+        json_dump(payload)
+    else:
+        print(f"learning: {'on' if enabled else 'off'}")
+    return 0
+
+
+def cmd_tracking(args: argparse.Namespace) -> int:
+    conn = connect()
+    disabled = args.cmd == "disable"
+    cwd = _cwd(args)
+    root = resolve_project_root(cwd)
+    with write_txn(conn):
+        if args.project:
+            set_setting(conn, "project.disabled", disabled, "project", root)
+        else:
+            set_setting(conn, "project.disabled", disabled, "global", "")
+    payload = {
+        "disabled": disabled,
+        "scope": "project" if args.project else "global",
+        "root": root if args.project else None,
+        "project_disabled": project_tracking_disabled(conn, root),
+    }
+    if args.json:
+        json_dump(payload)
+    else:
+        where = f"project {root}" if args.project else "all projects"
+        print(f"tracking {where}: {'disabled' if disabled else 'enabled'}")
+    return 0
+
+
+def cmd_web(args: argparse.Namespace) -> int:
+    root_dir = os.path.dirname(os.path.realpath(__file__))
+    if root_dir not in sys.path:
+        sys.path.insert(0, root_dir)
+    import evolve_web  # local module in the same repository
+    return int(evolve_web.serve(port=args.port, host=args.host,
+                                open_browser=not args.no_open))
 
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
@@ -2797,6 +3628,8 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     result = write_snapshot(conn, session_id, cwd, trigger, source="user", digest={}, note=args.note)
     if args.json:
         json_dump({"session_id": session_id, **result})
+    elif result.get("skipped") == "disabled":
+        print("tracking disabled for this project (run 'evolve enable --project')")
     else:
         snap = result["snapshot"]
         if result.get("skipped"):
@@ -2969,8 +3802,9 @@ def cmd__snapshot(args: argparse.Namespace) -> int:
         source_arg = "auto"
     result = write_snapshot(conn, session_id, effective_cwd, trigger,
                             source=source_arg, digest=digest)
+    snap = result.get("snapshot")
     json_dump({"session_id": session_id, "skipped": result.get("skipped"),
-               "snapshot_id": result["snapshot"]["id"], "trigger": result["trigger"]})
+               "snapshot_id": snap["id"] if snap else None, "trigger": result["trigger"]})
     return 0
 
 
@@ -3018,6 +3852,10 @@ def cmd__ingest(args: argparse.Namespace) -> int:
                 srow = get_session(conn, session_id)
                 if srow is not None:
                     project_id = int(srow["project_id"])
+            if project_id is not None:
+                proj = conn.execute("SELECT root FROM projects WHERE id=?", (project_id,)).fetchone()
+                if proj is not None and project_tracking_disabled(conn, proj["root"]):
+                    continue
             payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
             source_event_id = item.get("source_event_id")
             source_event_id = str(source_event_id)[:200] if source_event_id else None
@@ -3067,8 +3905,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
 EXPORT_TABLES = (
     "identities", "identity_versions", "projects", "workstreams", "sessions",
-    "session_snapshots", "decisions", "events", "telemetry", "sync_operations",
+    "session_snapshots", "decisions", "feedback", "lessons", "lesson_evidence",
+    "events", "telemetry", "sync_operations",
     "project_understanding", "project_understanding_versions", "settings",
+)
+
+_DELETE_ALL_ORDER = (
+    "lesson_evidence", "feedback", "lessons", "session_snapshots", "sessions",
+    "decisions", "workstreams", "events", "telemetry", "sync_operations",
+    "project_understanding_versions", "project_understanding", "identity_versions",
+    "projects", "settings", "identities",
 )
 
 
@@ -3157,14 +4003,37 @@ def cmd_forget(args: argparse.Namespace) -> int:
     with write_txn(conn):
         if args.session:
             sid = args.session
-            for table in ("telemetry", "events", "session_snapshots"):
+            affected_lessons = {
+                int(r["lesson_id"]) for r in conn.execute(
+                    "SELECT DISTINCT lesson_id FROM lesson_evidence WHERE session_id=?", (sid,)
+                ).fetchall()
+            }
+            event_ids = [
+                int(r["id"]) for r in conn.execute(
+                    "SELECT id FROM events WHERE session_id=?", (sid,)
+                ).fetchall()
+            ]
+            if event_ids:
+                marks = ",".join("?" for _ in event_ids)
+                affected_lessons.update(
+                    int(r["lesson_id"]) for r in conn.execute(
+                        f"SELECT DISTINCT lesson_id FROM lesson_evidence WHERE event_id IN ({marks})",
+                        event_ids,
+                    ).fetchall()
+                )
+                cur = conn.execute(f"DELETE FROM lesson_evidence WHERE event_id IN ({marks})", event_ids)
+                bump("lesson_evidence", cur.rowcount)
+            for table in ("feedback", "lesson_evidence", "telemetry", "events", "session_snapshots"):
                 cur = conn.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
                 bump(table, cur.rowcount)
+            for lesson_id in affected_lessons:
+                _recount_lesson(conn, lesson_id, now)
             cur = conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
             bump("sessions", cur.rowcount)
             for ws in conn.execute("SELECT id FROM workstreams").fetchall():
                 latest_snap = conn.execute(
-                    "SELECT id, session_id FROM session_snapshots WHERE workstream_id=? ORDER BY ts DESC, id DESC LIMIT 1",
+                    "SELECT id, session_id FROM session_snapshots WHERE workstream_id=?"
+                    " ORDER BY has_plan DESC, ts DESC, id DESC LIMIT 1",
                     (ws["id"],),
                 ).fetchone()
                 conn.execute(
@@ -3173,14 +4042,42 @@ def cmd_forget(args: argparse.Namespace) -> int:
                      latest_snap["session_id"] if latest_snap else None, ws["id"]),
                 )
         if args.event is not None:
+            affected_lessons = {
+                int(r["lesson_id"]) for r in conn.execute(
+                    "SELECT DISTINCT lesson_id FROM lesson_evidence WHERE event_id=?", (args.event,)
+                ).fetchall()
+            }
+            cur = conn.execute("DELETE FROM lesson_evidence WHERE event_id=?", (args.event,))
+            bump("lesson_evidence", cur.rowcount)
             cur = conn.execute("DELETE FROM events WHERE id=?", (args.event,))
             bump("events", cur.rowcount)
+            for lesson_id in affected_lessons:
+                _recount_lesson(conn, lesson_id, now)
         if args.project:
             project = find_project(conn, cwd)
             if project is None:
                 raise EvolveError("project not found for --project forget")
             pid = int(project["id"])
             root = project["root"]
+            project_lessons = {
+                int(r["id"]) for r in conn.execute("SELECT id FROM lessons WHERE project_id=?", (pid,)).fetchall()
+            }
+            affected_global: set[int] = set()
+            for r in conn.execute("SELECT DISTINCT lesson_id FROM lesson_evidence WHERE project_id=?", (pid,)).fetchall():
+                lid = int(r["lesson_id"])
+                if lid not in project_lessons:
+                    affected_global.add(lid)
+            cur = conn.execute(
+                "DELETE FROM lesson_evidence WHERE project_id=? OR lesson_id IN"
+                " (SELECT id FROM lessons WHERE project_id=?)", (pid, pid)
+            )
+            bump("lesson_evidence", cur.rowcount)
+            cur = conn.execute("DELETE FROM feedback WHERE project_id=?", (pid,))
+            bump("feedback", cur.rowcount)
+            cur = conn.execute("DELETE FROM lessons WHERE project_id=?", (pid,))
+            bump("lessons", cur.rowcount)
+            for lesson_id in affected_global:
+                _recount_lesson(conn, lesson_id, now)
             for table in ("telemetry", "events", "session_snapshots", "decisions", "sessions",
                           "project_understanding_versions", "project_understanding", "workstreams"):
                 if table == "project_understanding_versions":
@@ -3205,7 +4102,7 @@ def cmd_forget(args: argparse.Namespace) -> int:
             cur = conn.execute("DELETE FROM projects WHERE id=?", (pid,))
             bump("projects", cur.rowcount)
         if args.all:
-            for table in reversed(EXPORT_TABLES):
+            for table in _DELETE_ALL_ORDER:
                 cur = conn.execute(f"DELETE FROM {table}")
                 bump(table, cur.rowcount)
             ts = now
@@ -3214,9 +4111,15 @@ def cmd_forget(args: argparse.Namespace) -> int:
                 " VALUES(?,?,?,?,?,?,?)",
                 (PRIMARY_IDENTITY, "Evolve", "reio", 1, json.dumps(DEFAULT_IDENTITY_PROPERTIES), ts, ts),
             )
+            default_profile = {
+                "identity": {"name": "Evolve", "owner": "reio",
+                             "properties": dict(DEFAULT_IDENTITY_PROPERTIES)},
+                "rules": [],
+            }
             conn.execute(
                 "INSERT OR IGNORE INTO identity_versions(identity_id,version,ts,reason,profile_json) VALUES(?,?,?,?,?)",
-                (PRIMARY_IDENTITY, 1, ts, "initial", json.dumps({"rules": []})),
+                (PRIMARY_IDENTITY, 1, ts, "initial",
+                 json.dumps(default_profile, ensure_ascii=False, separators=(",", ":"))),
             )
     if args.json:
         json_dump({"forgot": counts, "hard": bool(args.hard)})
@@ -3395,10 +4298,57 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--session", required=True); p.add_argument("--workstream", required=True)
     p.add_argument("--reassign", action="store_true"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_session)
 
-    isp = sub.add_parser("identity", help="show the persistent collaboration identity")
+    isp = sub.add_parser("identity", help="show, version and export the persistent collaboration identity")
     isub = isp.add_subparsers(dest="identity_cmd", required=True)
     p = isub.add_parser("show", help="show identity JSON")
     add_json(p); p.set_defaults(func=cmd_identity)
+    p = isub.add_parser("set", help="update identity name/owner/properties and snapshot a new profile version")
+    p.add_argument("name", nargs="?", default=None, metavar="NAME")
+    p.add_argument("--owner"); p.add_argument("--property", action="append", default=None, metavar="KEY=VALUE")
+    p.add_argument("--clear-property", action="append", default=None, metavar="KEY")
+    p.add_argument("--reason"); add_json(p); p.set_defaults(func=cmd_identity)
+    p = isub.add_parser("export", help="export identity + all profile versions as JSON")
+    add_json(p); p.set_defaults(func=cmd_identity)
+    p = isub.add_parser("history", help="list identity profile versions")
+    add_json(p); p.set_defaults(func=cmd_identity)
+
+    usp = sub.add_parser("understanding", help="manage the Shared Understanding of a project (vision/principles/...)")
+    usub = usp.add_subparsers(dest="understanding_cmd", required=True)
+    p = usub.add_parser("show", help="show current Shared Understanding (optionally with version history)")
+    p.add_argument("--history", action="store_true"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_understanding)
+    p = usub.add_parser("set", help="set/replace Shared Understanding fields (CLI-only)")
+    p.add_argument("--vision"); p.add_argument("--principle", action="append", default=None, metavar="TEXT")
+    p.add_argument("--priority", action="append", default=None, metavar="TEXT")
+    p.add_argument("--focus"); p.add_argument("--question", action="append", default=None, metavar="TEXT")
+    p.add_argument("--reason"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_understanding)
+    p = usub.add_parser("history", help="list Shared Understanding versions")
+    add_cwd(p); add_json(p); p.set_defaults(func=cmd_understanding)
+
+    sp = sub.add_parser("profile", help="show what Evolve knows about you (identity, versions, preferences, lessons, understanding)")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_profile)
+
+    sp = sub.add_parser("rollback-profile", help="restore a previous identity/profile version and sync confirmed rules to Memo")
+    sp.add_argument("version", type=int, metavar="VERSION")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_rollback_profile)
+
+    lsp = sub.add_parser("learning", help="enable or disable automatic learning (CLI-only)")
+    lsub = lsp.add_subparsers(dest="learning_cmd", required=True)
+    for action in ("on", "off"):
+        p = lsub.add_parser(action, help=f"turn learning {action}")
+        add_json(p); p.set_defaults(func=cmd_learning)
+
+    for name, help_text in (
+        ("disable", "stop tracking the current project (or all projects without --project)"),
+        ("enable", "re-enable tracking"),
+    ):
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("--project", action="store_true"); add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_tracking)
+
+    sp = sub.add_parser("web", help="serve the read-only local Evolve timeline/profile UI (127.0.0.1)")
+    sp.add_argument("--port", type=int, default=8791)
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--no-open", action="store_true")
+    sp.set_defaults(func=cmd_web)
 
     sp = sub.add_parser("events", help="list long-lived collaboration evidence")
     sp.add_argument("--session"); sp.add_argument("--type"); sp.add_argument("--limit", type=int, default=50)

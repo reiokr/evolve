@@ -1,8 +1,16 @@
 # Evolve — arhitektuuri spetsifikatsioon
 
-**Versioon:** 0.3
-**Kuupäev:** 2026-12-18 (uuendatud 2026-12-20 pärast päris eval-i)
-**Staatus:** etapp 1 (MVP) rakendatud, testitud ja päris OpenCodis läbi proovitud (`docs/eval.md`); etapid 2–5 kavandatud. Rakendamise detailid ja testikäsk: `README.md`, `AGENTS.md`.
+**Versioon:** 0.4
+**Kuupäev:** 2026-12-20 (uuendatud etapp 2 rakendamise järel)
+**Staatus:** etapp 1 (MVP) ja **etapp 2 (identiteet/profiil, Shared Understanding, `evolve web`, disable/learning off) on rakendatud ja testitud**; etapid 3–5 on kavandatud. Etapp 1 päris eval: `docs/eval.md`. Rakendamise detailid ja testikäsk: `README.md`, `AGENTS.md`.
+
+**Versiooni 0.4 muudatused (2026-12-20, etapp 2):**
+1. **Skeem `user_version=3`**: lisandusid ettevalmistavad pikaajalise tõendi tabelid `feedback`, `lessons`, `lesson_evidence` (ptk 6.3; kasutus etapis 3); `identity_versions.profile_json` sisaldab nüüd `identity` metaandmeid + aktiivseid `rules` kirjeid ning v1 profiil migreeritakse rikastatud kujule.
+2. **Identiteet ja profiil**: `identity set/export/history`, `rollback-profile VERSION` taastab identiteedi + õppetunnid ja sünkroonib memo eelistused outbox'i kaudu (`run_sync` reconciler'iga), `profile` kuvab identiteedi, versioonid, memo eelistused, õppetunnid, understandingu ja sync-seisu.
+3. **Shared Understanding**: `understanding set/show/history` + `project_understanding(_versions)`; ilmub `<evolve-context>`-i ja `profile`/`web` vaadetesse; muudetav ainult CLI-st.
+4. **Privaatsus ja jälgimise juhtimine**: `learning on/off`, `disable/enable [--project]`; välja lülitatud projekt ei käivita context'i, snapshot'i ega ingest'i (plugin + CLI).
+5. **`evolve web`**: eraldi `evolve_web.py` + `web/index.html` (stdlib `ThreadingHTTPServer`, ainult GET, `127.0.0.1:8791`, inline CSS/JS, DOM `textContent`); API `/api/overview|sessions|snapshots|decisions|events|understanding|profile|sync|live`.
+6. Testid: `tests/test_evolve.py`, `tests/test_web.py` ja plugin-testid (vt ptk 14).
 
 **Versiooni 0.3 muudatused (2026-12-20 eval-ist):**
 1. **Plaanilisus (`session_snapshots.has_plan`, `user_version=2`)**: lugemissessiooni plaanita snapshot ei kirjuta üle tööharu osuteid/`next_action`'i; resume ja compaction eelistavad `has_plan=1` snapshoti (ptk 6.2, 7.2, 7.3).
@@ -128,18 +136,19 @@ Tööjaotus:
 
 1. **Storage** — SQLite ühendus, alglaadimine (`flock(.init.lock)`, skeem + WAL üks kord), migratsioonid (`PRAGMA user_version` + `_schema_ready`), transaktsioonid (`BEGIN IMMEDIATE` kirjutustel), retention/prune.
 2. **Scope/git** — `resolve_project_root(cwd)` (`git rev-parse --show-toplevel`, timeout 1,5 s, fallback `realpath(cwd)`); `git_state(repo)` (branch, head, clean/dirty, dirty files, `dirty_fingerprint`; vt ptk 11.3). Väljaspool git-hoidlat `is_git=false`, väljad `null`/`fingerprint_status='unavailable'`.
-3. **Identity/profile** — identiteet, `identity_versions` hetktõmmised, versiooni tõstmine kinnitatud muudatustel, `rollback-profile` (loob sync-op'id).
+3. **Identity/profile (etapp 2 valmis)** — identiteet, `identity_versions` hetktõmmised (`{identity:{name,owner,properties}, rules:[...]}`), versiooni tõstmine kinnitatud reegli muudatusel/rollbackil; `identity set/export/history`; `profile`; `rollback-profile` (loob sync-op'id ja käivitab `run_sync`).
 4. **Projects/workstreams/sessions** — projektid, tööharud (`create/list/attach/update/archive`), sessioonid, sessiooni staatused, manual-väljade ülekirjutamine.
 5. **Snapshot builder** — sisendiks pluginilt saadud `SessionDigest` (JSON stdin) + git + rewind; objektiivi/oleku/next_action'i tuletamine; workstreami link; dedupe; `session_snapshots` + `sessions` + `workstreams` + `telemetry` kirjed ühes transaktsioonis.
 6. **Context builder** — `<evolve-context>` koostamine (ptk 8): identiteet, Shared Understanding, tööharu + resume või tööharu-kandidaadid, otsused, kinnitatud/vaidlustatud õppetunnid, strateegiavihje, trust/drift; eelarve; tühja ploki korral mitte midagi. Eraldi `_compaction_state` lühike juhis compaction-kokkuvõtte jaoks.
 7. **Decisions** — otsuste lisamine/põhjendused/alternatiivid/supersede/staatus, seos sessiooni, tööharu ja tõenditega.
-8. **Evidence/ingest/telemetry** — pluginilt saadud voogude vastuvõtt (`_ingest`): `stream=telemetry` → `telemetry` tabel; `stream=evidence` → `events`/`feedback`; salatite filter; dedupe `source_event_id`; telemeetria lühike retention.
-9. **Reflection/lessons** (etapp 3) — tagasiside lugemine, toetavate/vastuoluliste tõendite arvestus (`lesson_evidence.effect`), kandidaatide loomine lävendite järgi, vaidlustatud õppetunnid, kinnitamine/tagasilükkamine.
+8. **Evidence/ingest/telemetry** — pluginilt saadud voogude vastuvõtt (`_ingest`): `stream=telemetry` → `telemetry` tabel; `stream=evidence` → `events`/`feedback`; salatite filter; dedupe `source_event_id`; telemeetria lühike retention; `disable --project` korral jäetakse selle projekti kirjed vahele.
+9. **Reflection/lessons** (etapp 3; skeem `lessons`/`lesson_evidence` on juba v3-s olemas) — tagasiside lugemine, toetavate/vastuoluliste tõendite arvestus (`lesson_evidence.effect`), kandidaatide loomine lävendite järgi, vaidlustatud õppetunnid, kinnitamine/tagasilükkamine.
 10. **Sync outbox/reconciler** — `sync_operations` ridade loomine, täitmine ja kontroll: `memo pref set/remove`, `memo pref list --json` reconciler; `pending/applied/failed/reconciled`; kasutatakse igas memo-kirjutuses (`learn confirm`, `rollback-profile`, `sync`).
 11. **Strategies/evaluations** (etapp 4) — kontekstitingimustega strateegiaversioonid (`applicable_when`, `avoid_when`), deterministlik A/B määramine, mõõdikute + friction'i kogumine ja raport.
-12. **Shared Understanding** (etapp 2) — `project_understanding` + versioonid, kasutaja CLI haldus, konteksti lühiväljavõte.
+12. **Shared Understanding (etapp 2 valmis)** — `project_understanding` + versioonid, kasutaja CLI haldus (`understanding set/show/history`), konteksti lühiväljavõte, `profile`/`web` vaated.
 13. **Memo/rewind integraatorid** — õhukesed wrapper'id subprocess-kutsungitele (timeout, `--json` parsimine, vea korral degradeerumine); testides ülekirjutatavad `MEMO_BIN`/`REWIND_BIN` ja `MEMO_HOME`/`REWIND_HOME`.
 14. **CLI** — `argparse` alamkäsud (ptk 10), `--json` igal pool, peidetud `_context`/`_compaction_state`/`_snapshot`/`_ingest`.
+15. **Web** — `evolve_web.py` + `web/index.html`: loopback-põhine, ainult GET, kirjutuskaitstud vaade (`overview`, sessioonid, snapshotid, otsused, sündmused, understanding, profile, sync); mutatsioonid ainult CLI kaudu.
 
 ### 5.2 OpenCode 2 plugin `plugin/evolve.ts`
 
@@ -155,12 +164,13 @@ Tööjaotus:
 - Kogu I/O ja otsustusloogika on CLI-s; plugin hoiab ainult lühiajalist mälu (sessiooni kataloog, laadimisvahemälu, todo viimane seis, tool-loendurid, `pendingReinject` hulk, `pendingEvents` puhver).
 - Iga hook ja tööriista `execute` on `try/catch`-is; logib ainult `console.error("[evolve] …")`. Vea või timeout'i korral vastab tühja plokiga / sõbraliku veateatega ega lase sessioonil katkeda.
 
-### 5.3 `evolve web` (etapp 2)
+### 5.3 `evolve web` (etapp 2 — valmis)
 
-- Eraldi väike moodul (nt `evolve_web.py` + `web/index.html`, sama muster nagu `rewind web`): `ThreadingHTTPServer`, ainult GET, ainult lugemine, vaikimisi `127.0.0.1:8791`.
-- Vaated: tööharude ja sessioonide ajatelg, snapshotid, otsused koos põhjenduste ja alternatiividega, tõendite detailvaated, „mida Evolve sinu kohta teab“ (aktiivsed memo eelistused `memo pref list --json` kaudu, kinnitatud/kandidaat/vaidlustatud õppetunnid, identiteet, versioonid), Shared Understanding ja selle ajalugu, sync-op'ide seis, koostööraport.
+- Eraldi moodul `evolve_web.py` + `web/index.html` (sama muster nagu `rewind web`): stdlib `ThreadingHTTPServer`, ainult GET, ainult lugemine, vaikimisi `127.0.0.1:8791`; käivitatakse `evolve web [--port] [--host] [--no-open]`.
+- API (JSON): `/api/overview`, `/api/sessions`, `/api/snapshots`, `/api/decisions`, `/api/events`, `/api/understanding`, `/api/profile`, `/api/sync`, `/api/live`; tundmatu tee → 404, muud HTTP-meetodid → 405. `cwd` on valikuline päringuparameeter (vaikimisi serveri käivitamise kataloog).
+- Vaated: identiteet/profiiliversioonid, tööharud ja sessioonide ajatelg, snapshotid (plaanilisus, trust/väljad), otsused koos põhjenduste ja alternatiividega, tõendid (`events`), „mida Evolve sinu kohta teab“ (aktiivsed memo eelistused `memo pref list --json` kaudu, kinnitatud/vaidlustatud õppetunnid, kandidaatide arv), Shared Understanding + ajalugu, sync-op'ide seis. Koostööraporti vaade lisandub etapis 3.
 - Kustutamine, rollback, kinnitamine, disable ja understandingu muutmine ei ole veebis — ainult CLI-s.
-- Ei mingeid väliseid ressursse; kasutajaandmete jaoks ainult `textContent`/DOM-helper (XSS-kaitse nagu rewindi veebis).
+- Ei mingeid väliseid ressursse; inline CSS/JS, `Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'`, kasutajaandmete jaoks ainult `textContent`/DOM-helper (XSS-kaitse nagu rewindi veebis). Testid: `tests/test_web.py`.
 
 ---
 
@@ -170,7 +180,7 @@ Tööjaotus:
 
 - Asukoht: `EVOLVE_HOME` või `~/.local/share/evolve/`; kataloog 0700, `evolve.db` 0600, `-wal`/`-shm` 0600.
 - SQLite WAL, `isolation_level=None`, kirjutused `BEGIN IMMEDIATE` all; alglaadimine üks kord `flock(.init.lock)`-iga (memo/rewindist õpitud võidujooksu vältimine — `PRAGMA journal_mode=WAL` mitte igas `connect()`-is).
-- Migratsioonid `PRAGMA user_version` järgi + `_schema_ready` kiirkontroll; `CREATE TABLE IF NOT EXISTS`.
+- Migratsioonid `PRAGMA user_version` järgi + `_schema_ready` kiirkontroll; `CREATE TABLE IF NOT EXISTS`; praegune versioon **`user_version=3`** (v2: `has_plan` + backfill; v3: `feedback`/`lessons`/`lesson_evidence` + `identity_versions` profiili rikastamine).
 - Kõik tekstiväljad, mis salvestavad kasutaja/agendi sisu (nii `telemetry` kui `events`/`feedback`/`decisions`/snapshot'id), läbivad **salatite filtri** (memo `_SECRET_PATTERNS` mustrid: `sk-…`, `ghp_…`, AWS, Slack, JWT, Bearer, PEM, `password/api_key = …`) enne salvestamist; tabamuse korral `[redacted]` või väli jäetakse vahele.
 - Globaalne `settings` tabel:
 
@@ -201,7 +211,7 @@ identities(
 identity_versions(                      -- etapp 2: profiili hetktõmmis rollbacki jaoks
   identity_id TEXT NOT NULL, version INTEGER NOT NULL, ts REAL NOT NULL,
   reason TEXT NOT NULL,
-  profile_json TEXT NOT NULL,           -- {rules:[{lesson_id, memo_key, scope, statement}]}
+  profile_json TEXT NOT NULL,           -- {identity:{name,owner,properties}, rules:[{lesson_id, memo_key, scope, statement}]}
   PRIMARY KEY(identity_id, version)
 )
 
@@ -314,7 +324,7 @@ telemetry(
 CREATE INDEX idx_telemetry_session_ts ON telemetry(session_id, ts);
 CREATE INDEX idx_telemetry_type_ts ON telemetry(type, ts);
 
--- AD-12: Memo ↔ Evolve idempotentne outbox (P0; esimene kirjutaja etapis 3)
+-- AD-12: Memo ↔ Evolve idempotentne outbox (P0; esimene kirjutaja rollback-profile etapis 2)
 sync_operations(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   op_key TEXT NOT NULL UNIQUE,          -- idempotentsusvõti, nt lesson:<id>:pref_set:<payload-hash>
@@ -346,6 +356,8 @@ project_understanding_versions(
   PRIMARY KEY(project_id, version)
 )
 ```
+
+**Skeemiversioon `user_version=3` (etapp 2):** `feedback`, `lessons` ja `lesson_evidence` tabelid luuakse juba praegu (ptk 6.3 DDL), et etapp 3 saaks neid ilma uue migratsioonita kasutama hakata; etapp 2 kasutab neist `lessons` (profiiliversioonide `rules`, `rollback-profile` taastamine) ja `lesson_evidence` loendureid (`_recount_lesson`). `identity_versions` v1 profiil migreeritakse kujule `{identity:{name,owner,properties}, rules:[...]}`; `export`/`import` ja `forget` katavad uued tabelid.
 
 **Collaboration Evidence (`events.type`):** `rewind.undo`, `decision.recorded`, `decision.superseded`, `feedback.recorded`, `lesson.candidate_created`, `lesson.confirmed`, `lesson.rejected`, `lesson.disputed`, `lesson.resolved`, `profile.rolled_back`, `identity.updated`, `understanding.updated`, `workstream.archived`, `strategy.assigned`, `strategy.promoted`, `strategy.rolled_back`.
 
@@ -974,7 +986,7 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 
 - Kasutavad ajutist `EVOLVE_HOME`/`MEMO_HOME`/`REWIND_HOME` ja ajutisi git-hoidlaid; päris hoidlaid ei puutu. Rewindi/memo integratsioonitestides kutsutakse päris `rewind.py`/`memo.py`-d ajutiste kodudega (või fake-bin, kui rewind/memo puudub).
 - **Põhi (etapp 1):** skeemi alglaadimine + migratsioon/user_version; identiteedi seeme; projektijuure tuvastus (git repo vs tavaline kataloog); snapshot tuletamine (manual > todo > fallback), dedupe, trigger'id; rewind-integratsioon (`rewind list --session` kaardistus, rewind puudumine); git drift + **dirty_fingerprint** (sama HEAD+clean võrdub; sama HEAD, kaks eri dirty sisu annavad eri räsi; untracked faili sisu muutus muudab räsi; faili ümbernimetamine muudab; unborn HEAD; piirangute ületus → `truncated`; timeout → `unavailable`); konteksti eelarve/kärpimine/tühi plokk/resume-allikas (`first` vs `compaction`); **workstreamid** (`create/list/attach/update`, auto-seos selge token-vaste korral, mitme aktiivse tööharu korral kandidaatide loend ja mitte-auto-seos, snapshot uuendab `workstreams.last_snapshot_id/next_action`, resume valib õige tööharu snapshot'i, mitte lihtsalt uusima projekti oma; `--reassign` kaitse); otsused + `supersedes` + staatused; events/telemetry eraldi, idempotentsus (`source_event_id`), salatite filter, telemeetria prune ei puuduta `events`; concurrent kirjutamine; export/import; forget/prune; **sync outbox** (`pending→applied`, memo viga → `failed` + backoff, korduskutse idempotentne, „memo juba kirjutas, Evolve ei jõudnud ack'ida“ → `reconciled` ilma teist kirjutust tegemata, pref_remove puuduva key peale → õnnestunud, paralleelne `sync`).
-- **Etapp 2:** `rollback-profile` + memo pref sync (õnnestumine ja osaline ebaõnnestumine → pending/failed, hilisem `evolve sync` parandab; korduskutse ei duplikaadi); identity_versions; **Shared Understanding** (set/show/history, versioonide järjekord, understanding ilmub konteksti ja kärbitakse eelarves); `purpose`/`profile`; disable/learning off; web API testid (ainult GET/read-only, XSS-safe).
+- **Etapp 2 (rakendatud):** `identity set/export/history` + skeem v3 migratsioon; `rollback-profile` + memo pref sync (õnnestumine ja osaline ebaõnnestumine → pending/failed, hilisem `evolve sync` parandab; korduskutse ei duplikaadi; pref_set/pref_remove kajastuvad `lessons.memo_key`/`memo_sync_state` veergudes); **Shared Understanding** (set/show/history, versioonide järjekord, understanding ilmub konteksti ja kärbitakse eelarves); `profile` (sh memo ebaõnnestumisel aus viga); `learning on/off`; `disable/enable --project` (context/snapshot/compaction/`_ingest`/CLI snapshot tühjad või vahele jäetud, plugin context hook ei süsti); `forget` uued tabelid + `_recount_lesson`; export/import uued tabelid; **web** (`tests/test_web.py`: kõik API-d, ainult GET, 405/404, CSP, inline-ressursid, `textContent`/XSS-safe).
 - **Etapp 3:** kategoriseeritud tagasiside; automaatsed mustandid ei loo reeglit; recurrence ≥2 eri `task_id` JA ≥2 eri sessiooni; sama task kahes sessioonis ei loo kandidaati; **lessons.key skoop** (global + project sama key korraga; kaks projekti sama key-ga; rejected järel uus candidate lubatud); `lesson_evidence` unikaalsusindeksid NULL-idega, `effect` loendurid õiged, `distinct_*` arvud; **vastuoluline tõend** → `disputed`, memo pref jääb puutumata; `learn show`; `learn confirm` disputed ilma `--statement`-ita keeldub, `--statement`-iga õnnestub ja lisab confirmation; confirm → memo pref tekib pärast sync'i, `memo_sync_state` õige; reject → pref_remove kui oli confirmed, muidu mitte; rollback-profile sync; `report` + **friction score** komponendid; learning off.
 - **Etapp 4:** **tingimuslik** strateegia (`applicable_when` kõik peavad kehtima, `avoid_when` blokeerib, puuduva `task_class`-iga ei osale); deterministlik rühm; context ei sisalda vihjet control/tingimusteta puhul, sisaldab candidate puhul; mõõdikute agregaat + kontekstigruppide raport; promote/rollback peatab vihje.
 - **Etapp 5:** import `untrusted` ei süstita/ei kinnita automaatselt.
@@ -982,7 +994,7 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 ### 14.2 Plugina testid (`tests/test_plugin.ts`, `bun test`)
 
 - Mock `ctx`: `tool.transform`, `tool.hook`, `session.hook("context"|"title"|"compaction")`, `session.get`, `session.context`, `session.prompt`, `command.transform`, `event.subscribe` (async-generator, mida test juhib), `location.directory`. Fake/ajutine `EVOLVE_BIN` (päris `evolve.py` + `EVOLVE_HOME` temp) või fake-skript vigade/timeout'ide simuleerimiseks.
-- Katted (13 testi): registreerimine (tööriist `evolve` action'ite enum, `/evolve`, context/title/compaction hookid, `execute.before/after`, event-subscribe); süst ainult esimesel kasutajapäringul; teisel päringul mitte; dispatch cache (1 CLI kutse sama päringu mitme mudelikutse kohta); `metadata.evolve` kaitse topeltsüsti vastu; immutable content massiivi käsitlemine; memo-ploki olemasolu ei sega; title hook eemaldab mõlemad; `todowrite` sisendist todo'de kogumine; `rewind` undo kutse → puhverdatud sündmus/`_ingest` (`stream=evidence`); event-subscribe `session.execution.succeeded` → snapshot pärast debounce'i; `shutdown` → kohe flush; `compaction.ended` → snapshot + `pendingReinject`; **compaction-järgne süst:** (a) uue kasutajasõnumiga ja (b) **ilma uue kasutajasõnumita** — simulatsioonis kutsutakse `context` hook uuesti vana viimase user-message'iga ja kontrollitakse, et `mode=compaction` plokk lisatakse ja `pendingReinject` tühjeneb; kui vana plokk säilis → duplikaati ei teki; `session.hook("compaction")` → `event.system` saab `_compaction_state` teksti, tühja/vigase CLI korral ei lisa; `deleted` → lõppsnaapshot; perioodiline timer ainult muutuse korral; vigane CLI → hook ei viska; `EVOLVE_DISABLED=1` → no-op; **owner registry tööruumi kaupa:** sama tööruumi uus `setup` tühistab vana timer'i/subscribe'i, teise tööruumi `setup` jätab esimese aktiivseks ja võõra tööruumi sessiooni sündmus ei tekita snapshoti; `ctx.session.context` mõlema vastusevormi normaliseerija; **workstream-tööriistad** (`start_workstream`, `attach_workstream`, `update_workstream` kutsuvad õigeid CLI argumente).
+- Katted (14 testi): registreerimine (tööriist `evolve` action'ite enum, `/evolve`, context/title/compaction hookid, `execute.before/after`, event-subscribe); süst ainult esimesel kasutajapäringul; teisel päringul mitte; dispatch cache (1 CLI kutse sama päringu mitme mudelikutse kohta); `metadata.evolve` kaitse topeltsüsti vastu; immutable content massiivi käsitlemine; memo-ploki olemasolu ei sega; title hook eemaldab mõlemad; `todowrite` sisendist todo'de kogumine; `rewind` undo kutse → puhverdatud sündmus/`_ingest` (`stream=evidence`); event-subscribe `session.execution.succeeded` → snapshot pärast debounce'i; `shutdown` → kohe flush; `compaction.ended` → snapshot + `pendingReinject`; **compaction-järgne süst:** (a) uue kasutajasõnumiga ja (b) **ilma uue kasutajasõnumita** — simulatsioonis kutsutakse `context` hook uuesti vana viimase user-message'iga ja kontrollitakse, et `mode=compaction` plokk lisatakse ja `pendingReinject` tühjeneb; kui vana plokk säilis → duplikaati ei teki; `session.hook("compaction")` → `event.system` saab `_compaction_state` teksti, tühja/vigase CLI korral ei lisa; `deleted` → lõppsnaapshot; perioodiline timer ainult muutuse korral; vigane CLI → hook ei viska; `EVOLVE_DISABLED=1` → no-op; **owner registry tööruumi kaupa:** sama tööruumi uus `setup` tühistab vana timer'i/subscribe'i, teise tööruumi `setup` jätab esimese aktiivseks ja võõra tööruumi sessiooni sündmus ei tekita snapshoti; `ctx.session.context` mõlema vastusevormi normaliseerija; **workstream-tööriistad** (`start_workstream`, `attach_workstream`, `update_workstream` kutsuvad õigeid CLI argumente); **project disable gate** (`disable --project` → context hook ei süsti ega loo sessiooni, event-snapshot ei kirjuta; `enable --project` taastab).
 - **Memo regressioonitest** (memos): eelolev `metadata.evolve` osa → memo süstib ikkagi; ei satu `_context --query`-sse; title eemaldab memo ja evolve osad. `rewind` testid jäävad muutmata ja roheliseks.
 
 ### 14.3 Käsitsi suitsutest päris OpenCodis (etapp 1 lõpus)
@@ -998,8 +1010,8 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 
 ### 14.4 Etappide vastuvõtukriteeriumid
 
-- **Etapp 1 (MVP):** kõik ptk 14.3 punktid 1–7 (ja 7 sync-väljade osas või etapp 3-s) + 2026-12-20 eval-i leiud: plaanita snapshot ei kirjuta tööharu seisu üle (`has_plan`), auto-seos ei käivitu ühest üldsõnast, `dirty`+`dirty` erineva fingerprintiga on `low`, owner-register tööruumi kaupa + event-filter; (päris eval kokkuvõte: `docs/eval.md`); **workstreamid töötavad** (loomine, kandidaadid, auto-seos, attach, resume valib õige tööharu); **sync outbox'i skeem + `evolve sync` + reconciler + testid on valmis** (kuulub P0, isegi kui esimene reaalne pref_set/pref_remove kirjutaja tuleb etapis 3); **dirty_fingerprint driftikontroll** töötab ja Trust-tasemed on testitud; automaatne snapshot töötab idle/periodic/shutdown/compaction/deleted; compaction-järgne süst on kaetud testidega (nii uue kui ilma uue kasutajasõnumita); hookid ei katkesta sessiooni; memo+rewind testid rohelised (koos memo regressioonitestiga); dokumenteeritud paigaldus; evolve ploki lisandumine ei muuda memo ploki sisu ega pealkirja.
-- **Etapp 2:** identiteedi JSON vastab spetsile; iga kinnitatud reegli muutus tõstab versiooni ja loob `identity_versions` kirje; `rollback-profile` taastab nii õppetunnid kui memo pref'id **outbox'i kaudu idempotentselt ja reconciler'iga**; **Shared Understanding** `set/show/history` töötab, ilmub kontekstis ja `profile`/`web`-is, muudetav ainult CLI-st; `profile`/`web` näitavad, mida Evolve sinu kohta teab, sh sync-seisu; `disable --project` ja `learning off` mõjuvad nii pluginale kui CLI-le; `forget` kustutab valitud andmed nii telemeetriast kui pikaajalistest tõenditest.
+- **Etapp 1 (MVP):** kõik ptk 14.3 punktid 1–7 (ja 7 sync-väljade osas või etapp 3-s) + 2026-12-20 eval-i leiud: plaanita snapshot ei kirjuta tööharu seisu üle (`has_plan`), auto-seos ei käivitu ühest üldsõnast, `dirty`+`dirty` erineva fingerprintiga on `low`, owner-register tööruumi kaupa + event-filter; (päris eval kokkuvõte: `docs/eval.md`); **workstreamid töötavad** (loomine, kandidaadid, auto-seos, attach, resume valib õige tööharu); **sync outbox'i skeem + `evolve sync` + reconciler + testid on valmis** (`rollback-profile` etapis 2 on esimene reaalne pref_set/pref_remove kirjutaja; etapp 3 lisab `learn confirm/reject`); **dirty_fingerprint driftikontroll** töötab ja Trust-tasemed on testitud; automaatne snapshot töötab idle/periodic/shutdown/compaction/deleted; compaction-järgne süst on kaetud testidega (nii uue kui ilma uue kasutajasõnumita); hookid ei katkesta sessiooni; memo+rewind testid rohelised (koos memo regressioonitestiga); dokumenteeritud paigaldus; evolve ploki lisandumine ei muuda memo ploki sisu ega pealkirja.
+- **Etapp 2 (rakendatud):** identiteedi JSON vastab spetsile; iga kinnitatud reegli muutus tõstab versiooni ja loob `identity_versions` kirje; `rollback-profile` taastab nii identiteedi kui õppetunnid ja memo pref'id **outbox'i kaudu idempotentselt ja reconciler'iga**; **Shared Understanding** `set/show/history` töötab, ilmub kontekstis ja `profile`/`web`-is, muudetav ainult CLI-st; `profile`/`web` näitavad, mida Evolve sinu kohta teab, sh sync-seisu; `disable --project` ja `learning off` mõjuvad nii pluginale kui CLI-le; `forget` kustutab valitud andmed nii telemeetriast kui pikaajalistest tõenditest.
 - **Etapp 3:** kategoriseeritud tagasiside salvestub; automaatsed mustandid ei loo ise reeglit; kandidaat tekib ainult distinct_tasks ≥2 JA distinct_sessions ≥2 + puhaste vastuoludeta; **lessons.key skoop-põhine unikaalsus** ja **lesson_evidence ID/effect/unikaalsusindeksid** testitud; vastuoluline tõend → `disputed` + memo pref jääb puutumata + context hoiatus; confirm disputed `--statement`-iga; confirm kirjutab memo pref **läbi sync-op'i** ja rollback eemaldab sama tee; reject käitub õigesti confirmed/candidate/disputed korral; tõendid/loendurid (`supporting/contradicting/distinct_tasks/distinct_sessions/distinct_projects/user_confirmations/last_validated_ts`) on õiged; `report` annab arvud + **Collaboration Friction Score** komponendid; learning off.
 - **Etapp 4:** eksperiment on vaikimisi väljas; lubatud ainult CLI-ga; rühm on sessiooni kohta deterministlik; **tingimuslik valik** (`applicable_when`/`avoid_when`) toimib ja vihje lisandub ainult sobivale `candidate` sessioonile eelarvesse mahtudes; raport grupeerib konteksti järgi ja näitab valimi suurust; promote/rollback käsitsi.
 - **Etapp 5:** ei rakendata enne etappide 1–3 positiivset mõõtmist; kui alustatakse, siis ainult kohalik eksport/import, `untrusted` ei süstita ega kinnita automaatselt.
@@ -1036,7 +1048,8 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 
 ```
 ~/projektid/evolve/
-├── evolve.py                  # CLI + storage + context + integratsioonid (etapid 1–4)
+├── evolve.py                  # CLI + storage + context + integratsioonid (etapid 1–2; 3–4 plaanis)
+├── evolve_web.py              # etapp 2: read-only loopback server (stdlib ThreadingHTTPServer)
 ├── plugin/
 │   └── evolve.ts              # OpenCode 2 V2 plugin (koopia → ~/.config/opencode/plugin/evolve.ts)
 ├── evolve.md                  # lühike globaalne õpetus; koopia ~/.config/opencode/evolve.md
@@ -1047,6 +1060,7 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 │   └── eval.md                # hindamisjuhend + tulemused (etapp 1+)
 ├── tests/
 │   ├── test_evolve.py
+│   ├── test_web.py
 │   └── test_plugin.ts
 ├── AGENTS.md                  # hooldaja märkmed (nagu memo/rewindil)
 └── README.md                  # kasutajale: paigaldus, käsud, näited

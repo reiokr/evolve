@@ -1,5 +1,7 @@
 # Evolve hindamine — etapp 1 (MVP)
 
+> **Märkus (2026-12-20):** see dokument on etapp 1 päris eval-i ajalooline tulemus. Pärast seda on valminud **etapp 2** (identiteet/profiil, Shared Understanding, `evolve web`, disable/learning off, skeem v3) ja testid on nüüd 35 testi `tests/test_evolve.py` + 2 testi `tests/test_web.py` (Python) ning 14 testi `tests/test_plugin.ts`; vt `README.md` ja `docs/architecture.md` v0.4. Etapp 3 (tagasiside/õppetunnid) on järgmine.
+
 **Läbiviimise kuupäev:** 2026-12-20
 **Keskkond:** OpenCode **2.6.4** + Memo (25 Python / 12 plugin testi) + Rewind (60 Python / 12 plugin testi) + Evolve (27 Python / 13 plugin testi)
 **Eval-projekt:** `/tmp/opencode/evolve-eval/demo-app` — väike `notes` Pythoni teek (git-hoidla, lokaalne sandbox, `AGENTS.md` keelab pushi/PR-i/commit'i ilma selge loata), 3 algset testi.
