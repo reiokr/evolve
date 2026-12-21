@@ -1,8 +1,15 @@
 # Evolve — arhitektuuri spetsifikatsioon
 
-**Versioon:** 0.6
-**Kuupäev:** 2026-12-21 (uuendatud etapp 4 rakendamise järel)
-**Staatus:** etapid **1 (MVP), 2, 3 ja 4 on rakendatud ja testitud**; etapp 5 on kavandatud. Etapp 1 päris eval: `docs/eval.md`. Rakendamise detailid ja testikäsk: `README.md`, `AGENTS.md`.
+**Versioon:** 0.7
+**Kuupäev:** 2026-12-21 (uuendatud etapp 5 kohaliku Experience Networki rakendamise järel)
+**Staatus:** etapid **1 (MVP), 2, 3, 4 ja 5 (kohalik eksport/import; võrku ei ole) on rakendatud ja testitud**. Etapp 1 päris eval: `docs/eval.md`. Rakendamise detailid ja testikäsk: `README.md`, `AGENTS.md`.
+
+**Versiooni 0.7 muudatused (2026-12-21, etapp 5 – kohalik Experience Network):**
+1. **Skeem `user_version=5`**: lisandus `experiences` tabel (`kind`, `statement`, `scope`, `environment_json`, `verification_json`, `source`, `trust CHECK(local_verified|untrusted)`, `created_ts`).
+2. **`experience add/list/show/verify`**: lokaalne kogemus salvestatakse salatite filtriga, vaikimisi `trust='local_verified'`; plugin-tööriist `record_experience` (kohalik, `source=agent`). Eksplitsiitne `experience verify ID` märgib imporditud kogemuse lokaalselt kontrollituks. Kogemused **ei** muutu automaatselt õppetundideks/reegliteks ega süstita `<evolve-context>`-i.
+3. **Portatiivne bundle**: `evolve export --experiences` annab JSON-bundle'i (`schema="evolve.experiences.v1"`), millest on eemaldatud salatid ja failiteed (`[path]`, tee-võtmed välja jäetud); `evolve import-experiences FILE` impordib kirjed **alati `trust='untrusted'`**, eemaldab teed/salatid, salvestab `verification_json`-i impordi metaandmed ja on `import_hash`-iga idempotentne; vigased kirjed loendatakse `skipped`.
+4. **Eraldus:** imporditud `untrusted` kogemusi ei süstita konteksti ega kinnitata automaatselt; `learn reflect` ei kasuta `experiences` tabelit; memo pref'e ei kirjutata. Täielik varundus (`export`/`import`) ja `forget --all` katavad `experiences`.
+5. Testid: `tests/test_evolve.py` 48 + `tests/test_web.py` 2 = 50 Python; `tests/test_plugin.ts` 16 (plugin `record_experience` kattega). Võrguprotokoll ja allkiri jäävad tulevikuotsuseks (ptk 17).
 
 **Versiooni 0.6 muudatused (2026-12-21, etapp 4):**
 1. **Skeem `user_version=4`**: lisandusid `strategies` ja `evaluations` tabelid (ptk 6.4).
@@ -70,7 +77,7 @@ Süsteemide vastutus:
 - Ei kopeeri ega duplikaadi memo eelistusi/mälestusi teise hoidlasse.
 - Ei muuda automaatselt püsireegleid, AGENTS.md-d ega Shared Understandingut.
 - Ei loo eraldi MCP-serverit enne, kui mõni väline klient seda päriselt vajab.
-- Experience Networki võrguprotokoll ei kuulu esimestesse etappidesse (vt ptk 17).
+- **Etapp 5 on kohalik Experience Network (eksport/import `untrusted`); võrguprotokoll ja allkirjastamine ei kuulu veel koodi (vt ptk 17).**
 
 ---
 
@@ -168,6 +175,7 @@ Tööjaotus:
 14. **CLI** — `argparse` alamkäsud (ptk 10), `--json` igal pool, peidetud `_context`/`_compaction_state`/`_snapshot`/`_ingest`.
 15. **Web (etapp 2–3 valmis)** — `evolve_web.py` + `web/index.html`: loopback-põhine, ainult GET, kirjutuskaitstud vaade (`overview`, sessioonid, snapshotid, otsused, sündmused, understanding, profile, sync, koostööraport `/api/report`); mutatsioonid ainult CLI kaudu.
 16. **Raport** — `build_report_payload` + `evolve report [--since 7d]`: koondid, tagasiside jaotus, õppetunnid, Collaboration Friction Score komponendid ja sessioonipõhine keskmine/mediaan.
+17. **Experience Network (etapp 5 valmis, kohalik)** — `experiences`, `experience add/list/show/verify`, `export --experiences` (salatid/teed eemaldatud JSON-bundle), `import-experiences` (alati `untrusted`, idempotentne, ei süstita/ei kinnitata automaatselt), plugin `record_experience`.
 
 ### 5.2 OpenCode 2 plugin `plugin/evolve.ts`
 
@@ -199,7 +207,7 @@ Tööjaotus:
 
 - Asukoht: `EVOLVE_HOME` või `~/.local/share/evolve/`; kataloog 0700, `evolve.db` 0600, `-wal`/`-shm` 0600.
 - SQLite WAL, `isolation_level=None`, kirjutused `BEGIN IMMEDIATE` all; alglaadimine üks kord `flock(.init.lock)`-iga (memo/rewindist õpitud võidujooksu vältimine — `PRAGMA journal_mode=WAL` mitte igas `connect()`-is).
-- Migratsioonid `PRAGMA user_version` järgi + `_schema_ready` kiirkontroll; `CREATE TABLE IF NOT EXISTS`; praegune versioon **`user_version=4`** (v2: `has_plan` + backfill; v3: `feedback`/`lessons`/`lesson_evidence` + `identity_versions` profiili rikastamine; v4: `strategies`/`evaluations`).
+- Migratsioonid `PRAGMA user_version` järgi + `_schema_ready` kiirkontroll; `CREATE TABLE IF NOT EXISTS`; praegune versioon **`user_version=5`** (v2: `has_plan` + backfill; v3: `feedback`/`lessons`/`lesson_evidence` + `identity_versions` profiili rikastamine; v4: `strategies`/`evaluations`; v5: `experiences`).
 - Kõik tekstiväljad, mis salvestavad kasutaja/agendi sisu (nii `telemetry` kui `events`/`feedback`/`decisions`/snapshot'id), läbivad **salatite filtri** (memo `_SECRET_PATTERNS` mustrid: `sk-…`, `ghp_…`, AWS, Slack, JWT, Bearer, PEM, `password/api_key = …`) enne salvestamist; tabamuse korral `[redacted]` või väli jäetakse vahele.
 - Globaalne `settings` tabel:
 
@@ -376,7 +384,7 @@ project_understanding_versions(
 )
 ```
 
-**Skeemiversioonid:** `user_version=3` (etapp 2) lõi `feedback`/`lessons`/`lesson_evidence` (kasutus etapis 3) ja rikastas `identity_versions` v1 profiili; `user_version=4` (etapp 4) lisab `strategies`/`evaluations` (ptk 6.4). Etapp 3 täidab `feedback`/`lessons`/`lesson_evidence` ridu (`_recount_lesson`, skoop-põhine unikaalsus), etapp 4 lisab strateegiad/hindamised; `export`/`import`, `forget` ja `prune` katavad kõik tabelid.
+**Skeemiversioonid:** `user_version=3` (etapp 2) lõi `feedback`/`lessons`/`lesson_evidence` (kasutus etapis 3) ja rikastas `identity_versions` v1 profiili; `user_version=4` (etapp 4) lisab `strategies`/`evaluations` (ptk 6.4); `user_version=5` (etapp 5) lisab `experiences` (ptk 6.5). Etapp 3 täidab `feedback`/`lessons`/`lesson_evidence` ridu (`_recount_lesson`, skoop-põhine unikaalsus), etapp 4 lisab strateegiad/hindamised, etapp 5 kohalikud kogemused; `export`/`import`, `forget` ja `prune` katavad kõik tabelid.
 
 **Collaboration Evidence (`events.type`):** `rewind.undo`, `decision.recorded`, `decision.superseded`, `feedback.recorded`, `lesson.candidate_created`, `lesson.confirmed`, `lesson.rejected`, `lesson.disputed`, `lesson.resolved`, `profile.rolled_back`, `identity.updated`, `understanding.updated`, `workstream.archived`, `strategy.assigned`, `strategy.promoted`, `strategy.rolled_back`.
 
@@ -496,9 +504,9 @@ evaluations(
 - **Määramine:** kui sobib, `sha256(session_id + ":" + strategy.key + ":" + experiment_salt) % 100 < round(ratio*100)` → `candidate` või `control`; salvestatakse `evaluations` kirje. Sama sessioon saab alati sama rühma.
 - **Mõõdikud** (`metrics_json`, uuendatakse snapshotidel ja lõpus): `user_corrections`, `rewind_undo_count`, `tool_errors`, `files_changed`, `checkpoints`, `duration_seconds`, `context_chars`, `friction_score` + komponendid, `explicit_outcome` (`evaluate session --success/--failure`). Raport grupeerib `task_class` + `signals_json` (kontekstuaalne võrdlus), näitab rühmade suurusi ega promooti automaatselt.
 
-### 6.5 Etapp 5 (ainult välja kirjutatud, mitte enne etappe 1–3)
+### 6.5 Etapp 5 skeem (kohalik Experience Network rakendatud; võrk hiljem)
 
-`experiences(id, kind, statement, scope, environment_json, verification_json, source, trust CHECK(trust IN ('local_verified','untrusted')), created_ts)` — imporditud kirjed on `untrusted`; neid ei süstita kunagi automaatselt reeglitena ega kinnitata ilma lokaalse kontrollita. Export-bundle on JSON (valikuline, salatid/path'id eemaldatud); võrguprotokoll ja allkiri on lahtine tulevikuotsus.
+`experiences(id, kind, statement, scope, environment_json, verification_json, source, trust CHECK(trust IN ('local_verified','untrusted')), created_ts)` — kohalik `experience add` salvestab vaikimisi `local_verified` (salatite filter); imporditud kirjed on **alati `untrusted`**, neid ei süstita kunagi automaatselt reeglitena ega kinnitata ilma lokaalse kontrollita (`experience verify ID` on eksplitsiitne CLI toiming, mis ei loo ikkagi õppetundi/memo pref'i). Export-bundle on JSON (`schema="evolve.experiences.v1"`, salatid ja tee-võtmed/absoluutsed teed eemaldatud); `import-experiences FILE` on `import_hash`-iga idempotentne ja loendab vigased kirjed `skipped`. Võrguprotokoll ja allkiri on lahtine tulevikuotsus.
 
 ---
 
@@ -775,7 +783,7 @@ export default {
 | `record_feedback` | `category`, `signal`, `reason` | `evolve feedback add … --source agent --session …` (+ valikuline `task_id`, `lesson_id`, `effect`) | 3 |
 | `get_evolution_report` | — | `evolve report --json` | 3 |
 | `tag_task` | `task_class` (+ valikuline `signals` objekt) | `evolve tag_task --session … --task-class … [--signals-json …] --cwd …` | 4 |
-| `record_experience` | (lahtine) | `evolve experience add … --trust local_verified` | 5 |
+| `record_experience` | `statement` (+ valikuline `kind`, `scope`, `environment` objekt) | `evolve experience add --statement … --source agent --trust local_verified [--cwd DIR]` | 5 |
 
 Tööriista kirjeldus on lühike, aga sisaldab: töö alguses — kui sessioon pole tööharuga seotud ja kasutaja jätkab olemasolevat tööd, kutsu `attach_workstream`, kui alustad uut eesmärki, `start_workstream`; otsused koos põhjenduste ja alternatiividega `record_decision`-iga; sessiooni eesmärk/next_action/blocked `update_session_state`-ga; kasutaja parandused/kiitused `record_feedback`-iga (vajadusel viisid `lesson_id`+`effect`); `get_decisions`/`get_session_resume` annavad täpsema info kui kontekstiplokk; **kinnitamine, tagasilükkamine, rollback, kustutamine, õppimise väljalülitamine, Shared Understandingu muutmine ja eksperimendid on ainult kasutajal CLI kaudu.** Tööriist ei sisalda tegevusi `confirm`, `reject`, `rollback`, `forget`, `disable`, `experiment`, `promote` ega `set_understanding`.
 
@@ -882,7 +890,8 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 | 4 | `strategies list\|show KEY\|add ... --when ... --avoid ...\|experiment start KEY --ratio R\|experiment stop KEY\|promote KEY\|rollback KEY` | tingimuslike strateegiate haldus ja opt-in A/B eksperiment (ainult kasutaja CLI) |
 | 4 | `evaluate session ID --success\|--failure [--note TEXT]` | sessiooni tulemuse märkimine ja `evaluations.metrics_json` uuendamine |
 | 4 | `strategies report [--key KEY] [--min-sample N] [--json]` | kontekstipõhine A/B võrdlus + valimi suurus |
-| 5 | `experience add ...`, `export --experiences`, `import-experiences FILE` | hiljem; imporditud `untrusted` |
+| 5 | `experience add [STATEMENT|--statement TEXT] [--kind K] [--scope S] [--environment JSON] [--source SRC] [--trust local_verified\|untrusted] [--cwd DIR] [--json]`, `experience list/show/verify ID` | kohalik kogemus + eksplitsiitne lokaalne kontroll; ei süstita/ei kinnitata automaatselt |
+| 5 | `export --experiences`, `import-experiences FILE [--json]` | kohalik JSON-bundle (salatid/teed eemaldatud); import alati `untrusted`, idempotentne |
 
 **Automaatne `reflect` (etapp 3):** plugin `idle`/`shutdown`/`deleted` korral harva (mitte iga tooli peale); kui `learning.enabled=false` globaalselt või projektil, on no-op; automaatne `reflect` ei kutsu kunagi memo CLI-d ega muuda reegleid — ainult `lessons`/kandidaadid.
 
@@ -1009,12 +1018,12 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 - **Etapp 2 (rakendatud):** `identity set/export/history` + skeem v3 migratsioon; `rollback-profile` + memo pref sync (õnnestumine ja osaline ebaõnnestumine → pending/failed, hilisem `evolve sync` parandab; korduskutse ei duplikaadi; pref_set/pref_remove kajastuvad `lessons.memo_key`/`memo_sync_state` veergudes); **Shared Understanding** (set/show/history, versioonide järjekord, understanding ilmub konteksti ja kärbitakse eelarves); `profile` (sh memo ebaõnnestumisel aus viga); `learning on/off`; `disable/enable --project` (context/snapshot/compaction/`_ingest`/CLI snapshot tühjad või vahele jäetud, plugin context hook ei süsti); `forget` uued tabelid + `_recount_lesson`; export/import uued tabelid; **web** (`tests/test_web.py`: kõik API-d, ainult GET, 405/404, CSP, inline-ressursid, `textContent`/XSS-safe).
 - **Etapp 3 (rakendatud):** `feedback add/list` (kategoriseeritud tagasiside + salatite filter); automaatne `rewind.undo` → `source=auto`, `category=unclassified`, `requires_validation=1` mustand (ei loo kandidaate); recurrence ≥2 eri `task_id` JA ≥2 eri sessiooni; sama task kahes sessioonis ei loo kandidaati; auto/unclassified ei loo kandidaate; **lessons.key skoop** (global + project sama key korraga; kaks projekti sama key-ga; rejected järel uus candidate ainult uue kasutaja-tagasisidega); `lesson_evidence` unikaalsusindeksid NULL-idega ja loendurid (`supporting/contradicting/distinct_tasks/distinct_sessions/distinct_projects/user_confirmations/last_validated_ts`); **vastuoluline tõend** → `disputed`, memo pref jääb puutumata, kontekstis hoiatus; `learn show/candidates/list`; `learn confirm` disputed ilma `--statement`-ita keeldub, `--statement`-iga õnnestub ja lisab/uuendab confirmationi; confirm → memo pref pärast sync'i, `memo_sync_state` õige, identity version + `identity_versions` profiil; confirm sync ebaõnnestumine → exit 1 + hilisem `sync --force` parandab; confirm `--global/--project`; reject → pref_remove kui confirmed/memo pref olemas, muidu mitte; `rollback-profile` sync; `forget --project` eemaldab projektipõhiste kinnitatud reeglite memo pref'id outbox'i kaudu; `report` + **friction score** komponendid (sh `--since` filter); `learning off` blokeerib reflect'i, hoiab olemasolevad kinnitatud reeglid; context lessons/disputed/candidates järjekord ja `learning off` peidab kandidaadirea; `forget`/export/import katavad uued tabelid.
 - **Etapp 4 (rakendatud):** **tingimuslik** strateegia (`applicable_when` kõik peavad kehtima, `avoid_when` blokeerib, puuduva `task_class`-iga ei osale); `strategies add/list/show`, `experiment start/stop`, deterministlik rühm (`sha256(session:key:salt)%100 < round(ratio*100)`); context ei sisalda vihjet control/tingimusteta/mittevastava signaaliga puhul, sisaldab `Strategy hint (experiment): …` candidate puhul (≤400 tähemärki); `tag_task` + automaatne `repeated_patch_failures` (`strategies.auto_signal_days`); `evaluations.metrics_json` uueneb snapshotidel ja `evaluate --success/--failure`; `strategies report` agregeerib rühmad ja kontekstigrupid (`task_class` + `signals`) ning märgib `small_sample` (`strategies.min_sample`); `promote` -> active vihje ilma A/B rühmata, `rollback` peatab eksperimendi / taastab eelmise aktiivse või jätab vihje ära; `verified_outcomes` loendab õnnestumisi; export/import/forget katavad `strategies`/`evaluations`.
-- **Etapp 5:** import `untrusted` ei süstita/ei kinnita automaatselt.
+- **Etapp 5 (rakendatud, kohalik):** `experience add` salvestab kogemuse (salatite filter); `export --experiences` eemaldab salatid/teed (`[path]`, tee-võtmed välja); `import-experiences` impordib alati `trust='untrusted'`, eemaldab teed/salatid, on idempotentne ja loendab vigased kirjed; imporditud `untrusted` ei süstita `<evolve-context>`-i, ei loo `lessons`/`sync_operations`'i ega memo pref'e; `experience verify` märgib lokaalselt kontrollituks ilma automaatse reeglita; `profile`/`status` näitavad kogemuste arve; export/import/forget --all katavad `experiences`.
 
 ### 14.2 Plugina testid (`tests/test_plugin.ts`, `bun test`)
 
 - Mock `ctx`: `tool.transform`, `tool.hook`, `session.hook("context"|"title"|"compaction")`, `session.get`, `session.context`, `session.prompt`, `command.transform`, `event.subscribe` (async-generator, mida test juhib), `location.directory`. Fake/ajutine `EVOLVE_BIN` (päris `evolve.py` + `EVOLVE_HOME` temp) või fake-skript vigade/timeout'ide simuleerimiseks.
-- Katted (16 testi): registreerimine (tööriist `evolve` action'ite enum sh `record_feedback`/`get_evolution_report`/`tag_task`, `/evolve`, context/title/compaction hookid, `execute.before/after`, event-subscribe); süst ainult esimesel kasutajapäringul; teisel päringul mitte; dispatch cache (1 CLI kutse sama päringu mitme mudelikutse kohta); `metadata.evolve` kaitse topeltsüsti vastu; immutable content massiivi käsitlemine; memo-ploki olemasolu ei sega; title hook eemaldab mõlemad; `todowrite` sisendist todo'de kogumine; `rewind` undo kutse → puhverdatud sündmus/`_ingest` (`stream=evidence`); event-subscribe `session.execution.succeeded` → snapshot pärast debounce'i; `shutdown` → kohe flush; `compaction.ended` → snapshot + `pendingReinject`; **compaction-järgne süst:** (a) uue kasutajasõnumiga ja (b) **ilma uue kasutajasõnumita** — simulatsioonis kutsutakse `context` hook uuesti vana viimase user-message'iga ja kontrollitakse, et `mode=compaction` plokk lisatakse ja `pendingReinject` tühjeneb; kui vana plokk säilis → duplikaati ei teki; `session.hook("compaction")` → `event.system` saab `_compaction_state` teksti, tühja/vigase CLI korral ei lisa; `deleted` → lõppsnaapshot; perioodiline timer ainult muutuse korral; vigane CLI → hook ei viska; `EVOLVE_DISABLED=1` → no-op; **owner registry tööruumi kaupa:** sama tööruumi uus `setup` tühistab vana timer'i/subscribe'i, teise tööruumi `setup` jätab esimese aktiivseks ja võõra tööruumi sessiooni sündmus ei tekita snapshoti; `ctx.session.context` mõlema vastusevormi normaliseerija; **workstream-tööriistad** (`start_workstream`, `attach_workstream`, `update_workstream` kutsuvad õigeid CLI argumente); **project disable gate** (`disable --project` → context hook ei süsti ega loo sessiooni, event-snapshot ei kirjuta; `enable --project` taastab); **`record_feedback`/`get_evolution_report`** tööriista valideerimine ja ringtöö; **automaatne reflect** `session.idle` peale (rate-limit env-iga) loob kandidaadi ja ei kirjuta Memosse; `learning off` korral CLI reflect on no-op; **`tag_task`** valideerib `task_class`/`signals` ja salvestab `sessions.task_class` + `task_signals_json`.
+- Katted (16 testi): registreerimine (tööriist `evolve` action'ite enum sh `record_feedback`/`get_evolution_report`/`tag_task`/`record_experience`, `/evolve`, context/title/compaction hookid, `execute.before/after`, event-subscribe); süst ainult esimesel kasutajapäringul; teisel päringul mitte; dispatch cache (1 CLI kutse sama päringu mitme mudelikutse kohta); `metadata.evolve` kaitse topeltsüsti vastu; immutable content massiivi käsitlemine; memo-ploki olemasolu ei sega; title hook eemaldab mõlemad; `todowrite` sisendist todo'de kogumine; `rewind` undo kutse → puhverdatud sündmus/`_ingest` (`stream=evidence`); event-subscribe `session.execution.succeeded` → snapshot pärast debounce'i; `shutdown` → kohe flush; `compaction.ended` → snapshot + `pendingReinject`; **compaction-järgne süst:** (a) uue kasutajasõnumiga ja (b) **ilma uue kasutajasõnumita** — simulatsioonis kutsutakse `context` hook uuesti vana viimase user-message'iga ja kontrollitakse, et `mode=compaction` plokk lisatakse ja `pendingReinject` tühjeneb; kui vana plokk säilis → duplikaati ei teki; `session.hook("compaction")` → `event.system` saab `_compaction_state` teksti, tühja/vigase CLI korral ei lisa; `deleted` → lõppsnaapshot; perioodiline timer ainult muutuse korral; vigane CLI → hook ei viska; `EVOLVE_DISABLED=1` → no-op; **owner registry tööruumi kaupa:** sama tööruumi uus `setup` tühistab vana timer'i/subscribe'i, teise tööruumi `setup` jätab esimese aktiivseks ja võõra tööruumi sessiooni sündmus ei tekita snapshoti; `ctx.session.context` mõlema vastusevormi normaliseerija; **workstream-tööriistad** (`start_workstream`, `attach_workstream`, `update_workstream` kutsuvad õigeid CLI argumente); **project disable gate** (`disable --project` → context hook ei süsti ega loo sessiooni, event-snapshot ei kirjuta; `enable --project` taastab); **`record_feedback`/`get_evolution_report`** tööriista valideerimine ja ringtöö; **automaatne reflect** `session.idle` peale (rate-limit env-iga) loob kandidaadi ja ei kirjuta Memosse; `learning off` korral CLI reflect on no-op; **`tag_task`** valideerib `task_class`/`signals` ja salvestab `sessions.task_class` + `task_signals_json`; **`record_experience`** valideerib `statement`/`environment` ja salvestab kohaliku `local_verified` kogemuse (ei süstita/ei kinnita automaatselt).
 - **Memo regressioonitest** (memos): eelolev `metadata.evolve` osa → memo süstib ikkagi; ei satu `_context --query`-sse; title eemaldab memo ja evolve osad. `rewind` testid jäävad muutmata ja roheliseks.
 
 ### 14.3 Käsitsi suitsutest päris OpenCodis (etapp 1 lõpus)
@@ -1034,7 +1043,7 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 - **Etapp 2 (rakendatud):** identiteedi JSON vastab spetsile; iga kinnitatud reegli muutus tõstab versiooni ja loob `identity_versions` kirje; `rollback-profile` taastab nii identiteedi kui õppetunnid ja memo pref'id **outbox'i kaudu idempotentselt ja reconciler'iga**; **Shared Understanding** `set/show/history` töötab, ilmub kontekstis ja `profile`/`web`-is, muudetav ainult CLI-st; `profile`/`web` näitavad, mida Evolve sinu kohta teab, sh sync-seisu; `disable --project` ja `learning off` mõjuvad nii pluginale kui CLI-le; `forget` kustutab valitud andmed nii telemeetriast kui pikaajalistest tõenditest.
 - **Etapp 3 (rakendatud):** kategoriseeritud tagasiside salvestub; automaatsed mustandid ei loo ise reeglit; kandidaat tekib ainult distinct_tasks ≥2 JA distinct_sessions ≥2 + puhaste vastuoludeta; **lessons.key skoop-põhine unikaalsus** ja **lesson_evidence ID/effect/unikaalsusindeksid** testitud; vastuoluline tõend → `disputed` + memo pref jääb puutumata + context hoiatus; confirm disputed `--statement`-iga; confirm kirjutab memo pref **läbi sync-op'i** ja rollback eemaldab sama tee; reject käitub õigesti confirmed/candidate/disputed korral; tõendid/loendurid (`supporting/contradicting/distinct_tasks/distinct_sessions/distinct_projects/user_confirmations/last_validated_ts`) on õiged; `report` annab arvud + **Collaboration Friction Score** komponendid; learning off.
 - **Etapp 4 (rakendatud):** eksperiment on vaikimisi väljas; lubatud ainult CLI-ga; rühm on sessiooni kohta deterministlik; **tingimuslik valik** (`applicable_when`/`avoid_when`) toimib ja vihje lisandub ainult sobivale `candidate` sessioonile eelarvesse mahtudes; raport grupeerib konteksti järgi ja näitab valimi suurust; promote/rollback käsitsi.
-- **Etapp 5:** ei rakendata enne etappide 1–3 positiivset mõõtmist; kui alustatakse, siis ainult kohalik eksport/import, `untrusted` ei süstita ega kinnita automaatselt.
+- **Etapp 5 (rakendatud, kohalik):** kohalik eksport/import `untrusted`; `untrusted` ei süstita ega kinnita automaatselt (võrku ja allkirja ei rakendatud).
 
 ---
 
@@ -1068,7 +1077,7 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 
 ```
 ~/projektid/evolve/
-├── evolve.py                  # CLI + storage + context + integratsioonid (etapid 1–4; 5 plaanis)
+├── evolve.py                  # CLI + storage + context + integratsioonid (etapid 1–5)
 ├── evolve_web.py              # etapp 2: read-only loopback server (stdlib ThreadingHTTPServer)
 ├── plugin/
 │   └── evolve.ts              # OpenCode 2 V2 plugin (koopia → ~/.config/opencode/plugin/evolve.ts)
@@ -1126,7 +1135,7 @@ cd ~/projektid/rewind && /usr/bin/python3 -m unittest discover -s tests -v && bu
 | Collaboration Engine + Reflection Engine | `feedback`, `lesson_evidence.effect`, kordumislävendid (tasks+sessions), vastuolulised tõendid → `disputed`, kandidaadid | 3 |
 | Evolution Engine Level 1–2 | kinnitatud õppetunnid → memo `pref` (outbox), korduskasutus, raport | 3 |
 | Evolution Engine Level 3 (Strategy Evolution) | tingimuslikud `strategies`/`evaluations` (Contextual Strategy Selection), opt-in A/B, promote/rollback | 4 |
-| Experience Network | `experiences`, kohalik eksport/import `untrusted`, võrk hiljem | 5 (edasi lükatud) |
+| Experience Network | `experiences`, kohalik eksport/import `untrusted`, võrk hiljem | 5 (kohalik valmis; võrk edasi lükatud) |
 | Turva- ja usaldusmudel | ptk 12: õiguste hierarhia, CLI-only kõrge riskiga tegevused, salatite filter, telemetry vs evidence retention, forget/disable, rollback, trust | kõik etapid |
 | UX: `/evolve …`, teated | `/evolve` käsk (kompaktne kaart), `evolve status/resume/report` CLI; eraldi TUI-teateid ei lisata MVP-s | 1–3 |
 | Mõõtmine | ptk 15: A vs B komplekt, mõõdikud + Collaboration Friction Score, väravad | 1+ |

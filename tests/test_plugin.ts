@@ -193,7 +193,7 @@ describe("registration", () => {
     for (const action of [
       "get_identity", "get_context", "get_project_state", "get_session_resume", "get_decisions",
       "start_workstream", "attach_workstream", "update_workstream", "record_decision", "update_session_state",
-      "record_feedback", "get_evolution_report", "tag_task",
+      "record_feedback", "get_evolution_report", "tag_task", "record_experience",
     ]) {
       expect(schema.properties.action.enum).toContain(action);
     }
@@ -564,6 +564,10 @@ describe("evolve tool", () => {
     expect((await evolveTool.execute({ action: "tag_task" }, ctx)).content).toContain('requires "task_class"');
     expect((await evolveTool.execute({ action: "tag_task", task_class: "bugfix-isolated", signals: "bad" }, ctx)).content)
       .toContain('requires "signals" to be an object');
+    expect((await evolveTool.execute({ action: "record_experience" }, ctx)).content)
+      .toContain('requires "statement"');
+    expect((await evolveTool.execute({ action: "record_experience", statement: "x", environment: "bad" }, ctx)).content)
+      .toContain('requires "environment" to be an object');
   });
 
   test("workstream, decision, state and read actions round-trip", async () => {
@@ -626,6 +630,19 @@ describe("evolve tool", () => {
     const tagSignals = JSON.parse(tagRow.task_signals_json);
     expect(tagSignals.isolated_bug).toBe(true);
     expect(tagSignals.stable_architecture).toBe(true);
+
+    const r8c = await evolveTool.execute({
+      action: "record_experience", statement: "Remember isolated bug scope before edits",
+      kind: "gotcha", scope: "global", environment: { os: "test", tag: "plugin" },
+    }, ctx);
+    expect(r8c.metadata.exitCode).toBe(0);
+    expect(r8c.content).toContain("saved experience #");
+    const expRow = queryAll("SELECT * FROM experiences ORDER BY id DESC")[0];
+    expect(expRow.source).toBe("agent");
+    expect(expRow.trust).toBe("local_verified");
+    expect(expRow.kind).toBe("gotcha");
+    expect(expRow.statement).toBe("Remember isolated bug scope before edits");
+    expect(JSON.parse(expRow.environment_json)).toEqual({ os: "test", tag: "plugin" });
 
     const r9 = await evolveTool.execute({ action: "get_project_state" }, ctx);
     expect(r9.metadata.exitCode).toBe(0);

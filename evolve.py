@@ -494,6 +494,19 @@ CREATE TABLE IF NOT EXISTS evaluations (
 CREATE INDEX IF NOT EXISTS idx_evaluations_strategy ON evaluations(strategy_id, arm);
 CREATE INDEX IF NOT EXISTS idx_evaluations_project ON evaluations(project_id, created_ts);
 
+CREATE TABLE IF NOT EXISTS experiences (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind              TEXT NOT NULL,
+    statement         TEXT NOT NULL,
+    scope             TEXT NOT NULL DEFAULT 'global',
+    environment_json  TEXT NOT NULL DEFAULT '{}',
+    verification_json TEXT NOT NULL DEFAULT '{}',
+    source            TEXT NOT NULL,
+    trust             TEXT NOT NULL CHECK (trust IN ('local_verified','untrusted')),
+    created_ts        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_experiences_trust_ts ON experiences(trust, created_ts DESC);
+
 CREATE TABLE IF NOT EXISTS events (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     ts              REAL NOT NULL,
@@ -570,7 +583,7 @@ CREATE TABLE IF NOT EXISTS settings (
 _SCHEMA_OBJECTS = (
     "identities", "identity_versions", "projects", "workstreams", "sessions",
     "session_snapshots", "decisions", "feedback", "lessons", "lesson_evidence",
-    "strategies", "evaluations", "events", "telemetry", "sync_operations",
+    "strategies", "evaluations", "experiences", "events", "telemetry", "sync_operations",
     "project_understanding", "project_understanding_versions", "settings",
 )
 
@@ -594,7 +607,7 @@ def _schema_ready(conn: sqlite3.Connection) -> bool:
                            % ",".join("?" for _ in _SCHEMA_OBJECTS), _SCHEMA_OBJECTS).fetchone()
         if int(row["n"]) != len(_SCHEMA_OBJECTS):
             return False
-        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 4:
+        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 5:
             return False
         return not _missing_snapshot_columns(conn)
     except sqlite3.Error:
@@ -673,7 +686,7 @@ def _initialize_db(conn: sqlite3.Connection) -> None:
                          PRIMARY_IDENTITY, legacy_profile,
                          json.dumps({"rules": []}), json.dumps({"rules": []}, ensure_ascii=False, separators=(",", ":"))),
                     )
-                conn.execute("PRAGMA user_version=4")
+                conn.execute("PRAGMA user_version=5")
                 return
             except sqlite3.OperationalError as exc:
                 msg = str(exc).lower()
@@ -2725,6 +2738,13 @@ def _profile_payload(conn: sqlite3.Connection, cwd: str | None, now: float | Non
             "feedback": int(conn.execute("SELECT COUNT(*) AS n FROM feedback").fetchone()["n"]),
             "lessons": int(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"]),
         },
+        "experiences": {
+            "total": int(conn.execute("SELECT COUNT(*) AS n FROM experiences").fetchone()["n"]),
+            "local_verified": int(conn.execute(
+                "SELECT COUNT(*) AS n FROM experiences WHERE trust='local_verified'").fetchone()["n"]),
+            "untrusted": int(conn.execute(
+                "SELECT COUNT(*) AS n FROM experiences WHERE trust='untrusted'").fetchone()["n"]),
+        },
     }
 
 
@@ -3254,6 +3274,176 @@ def build_strategy_report_payload(conn: sqlite3.Connection, key: str | None = No
     }
 
 
+# --------------------------------------------------------------------------- phase 5 helpers (experiences / local bundle)
+
+
+EXPERIENCE_TRUST = ("local_verified", "untrusted")
+_EXPERIENCE_PATH_RE = re.compile(
+    r"(?:file://[^\s\"'<>|)]+|(?:~|\$HOME)/[^\s\"'<>|)]+|[A-Za-z]:\\[^\s\"'<>|)]+"
+    r"|(?<![\w:/])/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)"
+)
+_EXPERIENCE_PATH_KEYS = {
+    "path", "paths", "cwd", "root", "project_root", "directory", "dir", "file",
+    "files", "home", "repo", "workspace", "source_path", "target_path",
+}
+
+
+def experience_dict(row: sqlite3.Row) -> dict[str, Any]:
+    env = _loads_json(row["environment_json"], {})
+    ver = _loads_json(row["verification_json"], {})
+    return {
+        "id": int(row["id"]),
+        "kind": row["kind"],
+        "statement": row["statement"],
+        "scope": row["scope"],
+        "environment": env if isinstance(env, dict) else {},
+        "verification": ver if isinstance(ver, dict) else {},
+        "source": row["source"],
+        "trust": row["trust"],
+        "created_ts": row["created_ts"],
+    }
+
+
+def _normalize_experience_token(raw: Any, label: str, default: str) -> str:
+    s = str(raw or default).strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,39}$", s):
+        raise EvolveError(f"invalid experience {label} {raw!r}: use lowercase [a-z0-9_-], max 40 chars")
+    return s
+
+
+def _parse_json_object(raw: str | None, label: str) -> dict[str, Any]:
+    if raw is None or raw == "":
+        return {}
+    try:
+        obj = json.loads(raw)
+    except Exception as exc:
+        raise EvolveError(f"invalid {label} JSON: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise EvolveError(f"{label} must be a JSON object")
+    return obj
+
+
+def _scrub_paths_text(text: Any) -> str:
+    s = _EXPERIENCE_PATH_RE.sub("[path]", str(text or ""))
+    return sanitize_text(s, 2000, collapse=True)
+
+
+def _scrub_for_export(value: Any, depth: int = 0) -> Any:
+    if depth > 6:
+        return "[truncated]"
+    if isinstance(value, str):
+        return _scrub_paths_text(value)
+    if isinstance(value, list):
+        return [_scrub_for_export(v, depth + 1) for v in value[:50]]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for i, (k, v) in enumerate(value.items()):
+            if i >= 100:
+                break
+            ks = sanitize_text(k, 80, collapse=True)
+            if not ks or ks.lower() in _EXPERIENCE_PATH_KEYS:
+                continue
+            out[ks] = _scrub_for_export(v, depth + 1)
+        return out
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    return _scrub_paths_text(str(value))
+
+
+def _build_experiences_bundle(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
+    now = now if now is not None else now_ts()
+    items: list[dict[str, Any]] = []
+    for row in conn.execute("SELECT * FROM experiences ORDER BY id").fetchall():
+        d = experience_dict(row)
+        items.append({
+            "kind": d["kind"],
+            "statement": _scrub_paths_text(d["statement"]),
+            "scope": d["scope"],
+            "environment": _scrub_for_export(d["environment"]),
+            "verification": _scrub_for_export(d["verification"]),
+            "source": _scrub_paths_text(d["source"]),
+            "trust": d["trust"],
+            "created_ts": d["created_ts"],
+        })
+    return {
+        "schema": "evolve.experiences.v1",
+        "exported_ts": now,
+        "count": len(items),
+        "experiences": items,
+    }
+
+
+def _import_experiences_bundle(conn: sqlite3.Connection, data: Any, now: float | None = None) -> dict[str, Any]:
+    """Import shared experiences locally. Imported items are ALWAYS untrusted and never auto-rules."""
+    now = now if now is not None else now_ts()
+    if isinstance(data, dict) and isinstance(data.get("experiences"), list):
+        items = data["experiences"]
+    elif isinstance(data, list):
+        items = data
+    elif isinstance(data, dict) and isinstance(data.get("statement"), str):
+        items = [data]
+    else:
+        raise EvolveError("experience bundle must be an object with an 'experiences' list or a list")
+    imported: list[int] = []
+    skipped = 0
+    with write_txn(conn):
+        for item in items:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            try:
+                raw_statement = item.get("statement")
+                statement = _scrub_paths_text(raw_statement) if isinstance(raw_statement, str) else ""
+                if not statement:
+                    raise EvolveError("empty statement")
+                kind = _normalize_experience_token(item.get("kind"), "kind", "experience")
+                scope = _normalize_experience_token(item.get("scope"), "scope", "global")
+            except EvolveError:
+                skipped += 1
+                continue
+            env = item.get("environment") if isinstance(item.get("environment"), dict) else {}
+            ver_in = item.get("verification") if isinstance(item.get("verification"), dict) else {}
+            env_clean = _scrub_for_export(env)
+            ver_clean = _scrub_for_export(ver_in)
+            if not isinstance(env_clean, dict):
+                env_clean = {}
+            if not isinstance(ver_clean, dict):
+                ver_clean = {}
+            orig_trust = sanitize_text(item.get("trust") or "untrusted", 30, collapse=True)
+            orig_source = _scrub_paths_text(item.get("source") or "")
+            import_hash = _sha256_text(_canonical_json({
+                "kind": kind, "statement": statement, "scope": scope,
+                "environment": env_clean, "verification": ver_clean,
+                "original_trust": orig_trust, "original_source": orig_source,
+            }))
+            existing = None
+            for r in conn.execute("SELECT id, verification_json FROM experiences").fetchall():
+                v = _loads_json(r["verification_json"], {})
+                if isinstance(v, dict) and v.get("import_hash") == import_hash:
+                    existing = r
+                    break
+            if existing is not None:
+                skipped += 1
+                continue
+            ver = dict(ver_clean)
+            ver.update({
+                "imported": True,
+                "imported_ts": now,
+                "original_trust": orig_trust,
+                "original_source": orig_source,
+                "import_hash": import_hash,
+            })
+            env_json = safe_payload_json(env_clean, max_total=8000)
+            ver_json = safe_payload_json(ver, max_total=8000)
+            cur = conn.execute(
+                "INSERT INTO experiences(kind,statement,scope,environment_json,verification_json,"
+                "source,trust,created_ts) VALUES(?,?,?,?,?,?,'untrusted',?)",
+                (kind, statement, scope, env_json, ver_json, "import", now),
+            )
+            imported.append(int(cur.lastrowid))
+    return {"imported": len(imported), "skipped": skipped, "ids": imported, "trust": "untrusted"}
+
+
 def _context_lessons(conn: sqlite3.Connection, project_id: int) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int]:
     confirmed = conn.execute(
         "SELECT id, key, scope, project_id, statement, status FROM lessons"
@@ -3741,6 +3931,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "lessons": int(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"]),
         "strategies": int(conn.execute("SELECT COUNT(*) AS n FROM strategies").fetchone()["n"]),
         "evaluations": int(conn.execute("SELECT COUNT(*) AS n FROM evaluations").fetchone()["n"]),
+        "experiences": int(conn.execute("SELECT COUNT(*) AS n FROM experiences").fetchone()["n"]),
         "events": int(conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]),
         "telemetry": int(conn.execute("SELECT COUNT(*) AS n FROM telemetry").fetchone()["n"]),
     }
@@ -3771,6 +3962,7 @@ def cmd_status(args: argparse.Namespace) -> int:
           f"snapshots={counts['snapshots']}, decisions={counts['decisions']}, "
           f"feedback={counts['feedback']}, lessons={counts['lessons']}, "
           f"strategies={counts['strategies']}, evaluations={counts['evaluations']}, "
+          f"experiences={counts['experiences']}, "
           f"events={counts['events']}, telemetry={counts['telemetry']})")
     print(f"Project: {payload['project']['name']} ({payload['project']['root']})")
     if project_disabled:
@@ -5069,6 +5261,130 @@ def cmd_strategies(args: argparse.Namespace) -> int:
     raise EvolveError(f"unknown strategies subcommand {sub!r}")
 
 
+def cmd_experience(args: argparse.Namespace) -> int:
+    conn = connect()
+    sub = args.experience_cmd
+    now = now_ts()
+    if sub == "add":
+        raw_statement = getattr(args, "statement", None) or getattr(args, "statement_opt", None)
+        if raw_statement is None or not str(raw_statement).strip():
+            raise EvolveError("experience add requires a statement")
+        statement = sanitize_text(raw_statement, 2000, collapse=True)
+        if not statement:
+            raise EvolveError("experience statement must not be empty")
+        kind = _normalize_experience_token(getattr(args, "kind", None), "kind", "experience")
+        scope = _normalize_experience_token(getattr(args, "scope", None), "scope", "global")
+        trust = getattr(args, "trust", None) or "local_verified"
+        if trust not in EXPERIENCE_TRUST:
+            raise EvolveError("trust must be local_verified or untrusted")
+        source = sanitize_text(getattr(args, "source", None) or "local", 100, collapse=True) or "local"
+        env = _parse_json_object(getattr(args, "environment", None), "environment")
+        ver = _parse_json_object(getattr(args, "verification", None), "verification")
+        ver.setdefault("method", "cli")
+        ver.setdefault("trust", trust)
+        ver.setdefault("recorded_ts", now)
+        env_json = safe_payload_json(env, max_total=8000)
+        ver_json = safe_payload_json(ver, max_total=8000)
+        with write_txn(conn):
+            cur = conn.execute(
+                "INSERT INTO experiences(kind,statement,scope,environment_json,verification_json,"
+                "source,trust,created_ts) VALUES(?,?,?,?,?,?,?,?)",
+                (kind, statement, scope, env_json, ver_json, source, trust, now),
+            )
+            eid = int(cur.lastrowid)
+            out = experience_dict(conn.execute("SELECT * FROM experiences WHERE id=?", (eid,)).fetchone())
+        if args.json:
+            json_dump(out)
+        else:
+            print(f"saved experience #{out['id']} [{out['trust']}] {out['kind']}: {out['statement']}")
+        return 0
+
+    if sub == "list":
+        where: list[str] = []
+        params: list[Any] = []
+        if getattr(args, "trust", None):
+            where.append("trust=?")
+            params.append(args.trust)
+        if getattr(args, "kind", None):
+            where.append("kind=?")
+            params.append(_normalize_experience_token(args.kind, "kind", "experience"))
+        if getattr(args, "scope", None):
+            where.append("scope=?")
+            params.append(_normalize_experience_token(args.scope, "scope", "global"))
+        sql = "SELECT * FROM experiences"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY created_ts DESC, id DESC"
+        out = [experience_dict(r) for r in conn.execute(sql, params).fetchall()]
+        if args.json:
+            json_dump(out)
+        elif not out:
+            print("no experiences")
+        else:
+            for e in out:
+                print(f"#{e['id']} [{e['trust']}] {e['kind']}/{e['scope']} ({e['source']}): {e['statement']}")
+        return 0
+
+    if sub == "show":
+        row = conn.execute("SELECT * FROM experiences WHERE id=?", (args.id,)).fetchone()
+        if row is None:
+            raise EvolveError(f"experience #{args.id} does not exist")
+        out = experience_dict(row)
+        if args.json:
+            json_dump(out)
+        else:
+            print(f"Experience #{out['id']} [{out['trust']}] kind={out['kind']} scope={out['scope']} "
+                  f"source={out['source']} created={fmt_time(out['created_ts'])}")
+            print(f"Statement: {out['statement']}")
+            if out["environment"]:
+                print("Environment: " + json.dumps(out["environment"], ensure_ascii=False))
+            if out["verification"]:
+                print("Verification: " + json.dumps(out["verification"], ensure_ascii=False))
+        return 0
+
+    if sub == "verify":
+        note = sanitize_text(args.note, 500, collapse=True) if getattr(args, "note", None) else None
+        with write_txn(conn):
+            row = conn.execute("SELECT * FROM experiences WHERE id=?", (args.id,)).fetchone()
+            if row is None:
+                raise EvolveError(f"experience #{args.id} does not exist")
+            ver = _loads_json(row["verification_json"], {})
+            if not isinstance(ver, dict):
+                ver = {}
+            ver.update({"verified_ts": now, "verified_by": "user_cli", "trust": "local_verified"})
+            if note:
+                ver["verification_note"] = note
+            conn.execute(
+                "UPDATE experiences SET trust='local_verified', verification_json=? WHERE id=?",
+                (safe_payload_json(ver, max_total=8000), args.id),
+            )
+            out = experience_dict(conn.execute("SELECT * FROM experiences WHERE id=?", (args.id,)).fetchone())
+        if args.json:
+            json_dump(out)
+        else:
+            print(f"verified experience #{out['id']} locally: {out['statement']}")
+        return 0
+
+    raise EvolveError(f"unknown experience subcommand {sub!r}")
+
+
+def cmd_import_experiences(args: argparse.Namespace) -> int:
+    conn = connect()
+    try:
+        with open(args.file, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError as exc:
+        raise EvolveError(f"cannot read {args.file}: {exc}") from exc
+    except Exception as exc:
+        raise EvolveError(f"invalid experiences JSON: {exc}") from exc
+    payload = _import_experiences_bundle(conn, data)
+    if args.json:
+        json_dump(payload)
+    else:
+        print(f"imported {payload['imported']} experience(s) as untrusted (skipped {payload['skipped']})")
+    return 0
+
+
 def _identity_version_rows(conn: sqlite3.Connection, include_profile: bool = False) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT version, ts, reason, profile_json FROM identity_versions WHERE identity_id=?"
@@ -5480,6 +5796,9 @@ def cmd_profile(args: argparse.Namespace) -> int:
         uline = _understanding_line(understanding)
         if uline:
             print(uline)
+    exps = payload.get("experiences") or {}
+    print(f"Experiences: total={exps.get('total', 0)} local_verified={exps.get('local_verified', 0)} "
+          f"untrusted={exps.get('untrusted', 0)}")
     sync = payload["sync"]
     print(f"Sync: pending={sync['pending']} failed={sync['failed']} applied={sync['applied']} "
           f"reconciled={sync['reconciled']}")
@@ -5859,14 +6178,15 @@ def cmd_sync(args: argparse.Namespace) -> int:
 EXPORT_TABLES = (
     "identities", "identity_versions", "projects", "workstreams", "sessions",
     "session_snapshots", "decisions", "feedback", "lessons", "lesson_evidence",
-    "strategies", "evaluations", "events", "telemetry", "sync_operations",
-    "project_understanding", "project_understanding_versions", "settings",
+    "strategies", "evaluations", "experiences", "events", "telemetry",
+    "sync_operations", "project_understanding", "project_understanding_versions",
+    "settings",
 )
 
 _DELETE_ALL_ORDER = (
-    "lesson_evidence", "evaluations", "strategies", "feedback", "lessons",
-    "session_snapshots", "sessions", "decisions", "workstreams", "events",
-    "telemetry", "sync_operations", "project_understanding_versions",
+    "lesson_evidence", "evaluations", "strategies", "experiences", "feedback",
+    "lessons", "session_snapshots", "sessions", "decisions", "workstreams",
+    "events", "telemetry", "sync_operations", "project_understanding_versions",
     "project_understanding", "identity_versions", "projects", "settings",
     "identities",
 )
@@ -5874,6 +6194,9 @@ _DELETE_ALL_ORDER = (
 
 def cmd_export(args: argparse.Namespace) -> int:
     conn = connect()
+    if getattr(args, "experiences", False):
+        json_dump(_build_experiences_bundle(conn))
+        return 0
     lines: list[str] = []
     counts: dict[str, int] = {}
     for table in EXPORT_TABLES:
@@ -6443,11 +6766,40 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--query", required=True); sp.add_argument("--limit", type=int, default=5)
     add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_context)
 
-    sp = sub.add_parser("export", help="export all tables as JSONL")
-    sp.add_argument("--all", action="store_true"); add_json(sp); sp.set_defaults(func=cmd_export)
+    sp = sub.add_parser("export", help="export all tables as JSONL (or an experiences bundle with --experiences)")
+    sp.add_argument("--all", action="store_true")
+    sp.add_argument("--experiences", action="store_true")
+    add_json(sp); sp.set_defaults(func=cmd_export)
 
     sp = sub.add_parser("import", help="import JSONL/JSON backup")
     sp.add_argument("file", metavar="FILE"); add_json(sp); sp.set_defaults(func=cmd_import)
+
+    sp = sub.add_parser("import-experiences", help="import an experiences bundle as untrusted records")
+    sp.add_argument("file", metavar="FILE"); add_json(sp); sp.set_defaults(func=cmd_import_experiences)
+
+    esp = sub.add_parser("experience", help="store/inspect portable experiences (never auto-injected rules)")
+    esub = esp.add_subparsers(dest="experience_cmd", required=True)
+    p = esub.add_parser("add", help="add a local experience record")
+    p.add_argument("statement", nargs="?", default=None)
+    p.add_argument("--statement", dest="statement_opt", default=None)
+    p.add_argument("--kind", default="experience")
+    p.add_argument("--scope", default="global")
+    p.add_argument("--environment")
+    p.add_argument("--verification")
+    p.add_argument("--source", default="local")
+    p.add_argument("--trust", choices=EXPERIENCE_TRUST, default="local_verified")
+    add_cwd(p); add_json(p); p.set_defaults(func=cmd_experience)
+    p = esub.add_parser("list", help="list experiences (optional trust/kind/scope filters)")
+    p.add_argument("--trust", choices=EXPERIENCE_TRUST)
+    p.add_argument("--kind"); p.add_argument("--scope")
+    add_json(p); p.set_defaults(func=cmd_experience)
+    p = esub.add_parser("show", help="show one experience")
+    p.add_argument("id", type=int, metavar="ID")
+    add_json(p); p.set_defaults(func=cmd_experience)
+    p = esub.add_parser("verify", help="mark an experience locally verified (explicit user CLI action)")
+    p.add_argument("id", type=int, metavar="ID")
+    p.add_argument("--note")
+    add_json(p); p.set_defaults(func=cmd_experience)
 
     sp = sub.add_parser("forget", help="forget session/event/project/all data")
     sp.add_argument("--session"); sp.add_argument("--event", type=int)

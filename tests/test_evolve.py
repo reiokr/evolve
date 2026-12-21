@@ -1137,24 +1137,25 @@ class Phase2Tests(EvolveTestBase):
         self.assertEqual(rolled[0]["payload"]["to_version"], 1)
 
     def test_schema_v3_migration_enriches_initial_profile(self) -> None:
+        tables = ("feedback", "lessons", "lesson_evidence", "strategies", "evaluations", "experiences")
         conn = ev.connect()
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
-        for table in ("feedback", "lessons", "lesson_evidence", "strategies", "evaluations"):
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
+        for table in tables:
             self.assertIsNotNone(conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone())
         self.assertEqual(json.loads(conn.execute(
             "SELECT profile_json FROM identity_versions WHERE version=1"
         ).fetchone()[0])["identity"]["name"], "Evolve")
-        # Simulate a pre-v3 database: drop the v3/v4 tables, lower user_version and reset the v1 profile.
-        for table in ("evaluations", "strategies", "lesson_evidence", "lessons", "feedback"):
+        # Simulate a pre-v3 database: drop the v3/v4/v5 tables, lower user_version and reset the v1 profile.
+        for table in reversed(tables):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("PRAGMA user_version=2")
         conn.execute("UPDATE identity_versions SET profile_json='{\"rules\": []}' WHERE version=1")
         conn.close()
         conn2 = ev.connect()
-        self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], 4)
-        for table in ("feedback", "lessons", "lesson_evidence", "strategies", "evaluations"):
+        self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], 5)
+        for table in tables:
             self.assertIsNotNone(conn2.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone())
@@ -1165,19 +1166,30 @@ class Phase2Tests(EvolveTestBase):
         self.assertEqual(profile["identity"]["properties"], ev.DEFAULT_IDENTITY_PROPERTIES)
         self.assertEqual(profile["rules"], [])
         conn2.close()
-        # Simulate a v3 database without the v4 strategy/evaluation tables.
+        # Simulate a v3 database without the v4/v5 tables.
         conn3 = ev.connect()
-        conn3.execute("DROP TABLE evaluations")
-        conn3.execute("DROP TABLE strategies")
+        for table in ("experiences", "evaluations", "strategies"):
+            conn3.execute(f"DROP TABLE {table}")
         conn3.execute("PRAGMA user_version=3")
         conn3.close()
         conn4 = ev.connect()
-        self.assertEqual(conn4.execute("PRAGMA user_version").fetchone()[0], 4)
-        for table in ("strategies", "evaluations"):
+        self.assertEqual(conn4.execute("PRAGMA user_version").fetchone()[0], 5)
+        for table in ("strategies", "evaluations", "experiences"):
             self.assertIsNotNone(conn4.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone())
         conn4.close()
+        # Simulate a v4 database without experiences.
+        conn5 = ev.connect()
+        conn5.execute("DROP TABLE experiences")
+        conn5.execute("PRAGMA user_version=4")
+        conn5.close()
+        conn6 = ev.connect()
+        self.assertEqual(conn6.execute("PRAGMA user_version").fetchone()[0], 5)
+        self.assertIsNotNone(conn6.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='experiences'"
+        ).fetchone())
+        conn6.close()
 
     def test_understanding_cli_context_profile_history(self) -> None:
         empty = self.evolve_json("understanding", "show", cwd=self.work)
@@ -2332,6 +2344,205 @@ class Phase4Tests(EvolveTestBase):
         self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM strategies").fetchone()["n"], 0)
         self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM evaluations").fetchone()["n"], 0)
         conn.close()
+
+
+class Phase5Tests(EvolveTestBase):
+    def test_experience_add_list_show_verify_and_never_auto_injected(self) -> None:
+        secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+        e = self.evolve_json(
+            "experience", "add", "Remember /home/rk/projektid/foo uses config before edits",
+            "--kind", "gotcha", "--scope", "project",
+            "--environment", json.dumps({"os": "CachyOS", "api_key": secret, "note": "plain"}),
+            "--source", "user", "--verification", json.dumps({"method": "manual", "checked": True}),
+        )
+        self.assertEqual(e["trust"], "local_verified")
+        self.assertEqual(e["kind"], "gotcha")
+        self.assertEqual(e["scope"], "project")
+        self.assertEqual(e["source"], "user")
+        self.assertTrue(e["verification"]["checked"])
+        self.assertEqual(e["environment"]["os"], "CachyOS")
+        self.assertNotIn(secret, json.dumps(e["environment"]))
+        self.assertIn("[redacted]", json.dumps(e["environment"]))
+        e2 = self.evolve_json("experience", "add", "--statement", f"Inspect {secret} carefully",
+                              "--kind", "pattern", "--trust", "untrusted", "--source", "test")
+        self.assertEqual(e2["trust"], "untrusted")
+        self.assertNotIn(secret, e2["statement"])
+        self.assertIn("[redacted]", e2["statement"])
+        # validation
+        self.evolve("experience", "add", "--kind", "gotcha", expect=1)
+        self.evolve("experience", "add", "x", "--environment", "{bad", expect=1)
+        self.evolve("experience", "add", "x", "--kind", "Bad Kind!", expect=1)
+        self.evolve("experience", "show", "9999", expect=1)
+        listed = self.evolve_json("experience", "list")
+        self.assertEqual({x["id"] for x in listed}, {e["id"], e2["id"]})
+        self.assertEqual([x["id"] for x in self.evolve_json("experience", "list", "--trust", "untrusted")],
+                         [e2["id"]])
+        self.assertEqual([x["id"] for x in self.evolve_json("experience", "list", "--kind", "gotcha")],
+                         [e["id"]])
+        shown = self.evolve_json("experience", "show", str(e["id"]))
+        self.assertEqual(shown["statement"], e["statement"])
+        verified = self.evolve_json("experience", "verify", str(e2["id"]), "--note", "locally reviewed")
+        self.assertEqual(verified["trust"], "local_verified")
+        self.assertEqual(verified["verification"]["verified_by"], "user_cli")
+        self.assertEqual(verified["verification"]["verification_note"], "locally reviewed")
+        self.assertIsNotNone(verified["verification"]["verified_ts"])
+        self.assertEqual(self.evolve_json("experience", "list", "--trust", "untrusted"), [])
+        # experiences never become lessons/rules/memo prefs/events automatically
+        self.evolve_json("workstream", "create", "Exp Ctx", "--key", "exp-ctx",
+                         "--objective", "Other context", "--session", "ses_exp_ctx")
+        ctx = self.evolve_json("_context", "--session", "ses_exp_ctx", "--mode", "first", "--query", "exp-ctx")
+        self.assertIn("Workstream: exp-ctx", ctx["block"])
+        self.assertNotIn("Remember /home/rk", ctx["block"])
+        self.assertNotIn("Inspect", ctx["block"])
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM sync_operations").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"], 0)
+        conn.close()
+        prefs = json.loads(self.memo("pref", "list", "--json", "--cwd", str(self.work)).stdout)["preferences"]
+        self.assertEqual(prefs, [])
+        prof = self.evolve_json("profile", cwd=self.work)
+        self.assertEqual(prof["experiences"], {"total": 2, "local_verified": 2, "untrusted": 0})
+        human = self.evolve("profile", cwd=self.work)
+        self.assertIn("Experiences: total=2", human.stdout)
+        self.evolve_json("forget", "--all")
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM experiences").fetchone()["n"], 0)
+        conn.close()
+
+    def test_export_import_experiences_untrusted_paths_secrets_dedupe_and_no_rules(self) -> None:
+        secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ654321"
+        local = self.evolve_json(
+            "experience", "add", "Check /home/rk/projektid/secret/file.py before ship",
+            "--kind", "gotcha",
+            "--environment", json.dumps({
+                "os": "Linux", "path": "/home/rk/projektid/secret",
+                "nested": {"cwd": "/tmp/private", "files": ["/etc/passwd"], "ok": True},
+                "token": secret,
+            }),
+            "--source", "user",
+        )
+        bundle = json.loads(self.evolve("export", "--experiences").stdout)
+        self.assertEqual(bundle["schema"], "evolve.experiences.v1")
+        self.assertEqual(bundle["count"], 1)
+        item = bundle["experiences"][0]
+        self.assertIn("[path]", item["statement"])
+        for forbidden in ("/home/rk", "/tmp/", "/etc/", secret):
+            self.assertNotIn(forbidden, json.dumps(item, ensure_ascii=False))
+        self.assertNotIn("path", item["environment"])
+        self.assertNotIn("cwd", item["environment"]["nested"])
+        self.assertNotIn("files", item["environment"]["nested"])
+        self.assertTrue(item["environment"]["nested"]["ok"])
+        # Crafted bundle: claims local_verified, has paths/secrets, plus one invalid item.
+        malicious = {
+            "schema": "evolve.experiences.v1",
+            "experiences": [
+                {
+                    "kind": "gotcha",
+                    "statement": f"Remote /home/rk/secret/file.py uses {secret}",
+                    "scope": "global", "trust": "local_verified", "created_ts": 1,
+                    "environment": {
+                        "cwd": "/home/rk/x", "os": "Linux", "token": secret,
+                        "nested": {"file": "/etc/passwd", "keep": 1},
+                    },
+                    "verification": {
+                        "trust": "local_verified", "note": "/home/rk/verify", "token": secret,
+                    },
+                    "source": "remote /home/rk/x",
+                },
+                {"kind": "Bad Kind!", "statement": "should be skipped"},
+                {
+                    "statement": "Valid imported /tmp/x/foo experience",
+                    "trust": "untrusted", "source": "peer",
+                    "environment": {"nested": {"path": "/var/secret", "ok": "yes"}},
+                    "verification": {"ok": True},
+                },
+            ],
+        }
+        bundle_file = self.root / "phase5-bundle.json"
+        bundle_file.write_text(json.dumps(malicious), encoding="utf-8")
+        fresh = self.root / "fresh-phase5"
+        fresh.mkdir()
+        env_extra = {"EVOLVE_HOME": str(fresh)}
+        imp = self.evolve_json("import-experiences", str(bundle_file), env_extra=env_extra)
+        self.assertEqual(imp["imported"], 2)
+        self.assertEqual(imp["skipped"], 1)
+        self.assertEqual(imp["trust"], "untrusted")
+        conn = sqlite3.connect(str(fresh / "evolve.db"))
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM experiences ORDER BY id").fetchall()
+        self.assertEqual(len(rows), 2)
+        for r in rows:
+            self.assertEqual(r["trust"], "untrusted")
+            self.assertEqual(r["source"], "import")
+            joined = r["statement"] + r["environment_json"] + r["verification_json"]
+            for forbidden in ("/home/rk", "/tmp/", "/etc/", "/var/", secret):
+                self.assertNotIn(forbidden, joined)
+            self.assertIn("[path]", r["statement"])
+            ver = json.loads(r["verification_json"])
+            self.assertTrue(ver["imported"])
+            self.assertIn("import_hash", ver)
+        ver0 = json.loads(rows[0]["verification_json"])
+        self.assertEqual(ver0["original_trust"], "local_verified")
+        self.assertNotIn("/home/rk", ver0.get("original_source", ""))
+        env0 = json.loads(rows[0]["environment_json"])
+        self.assertNotIn("cwd", env0)
+        self.assertNotIn("file", env0["nested"])
+        self.assertEqual(env0["nested"]["keep"], 1)
+        self.assertEqual(env0["os"], "Linux")
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM sync_operations").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM feedback").fetchone()["n"], 0)
+        imported_id = int(rows[0]["id"])
+        conn.close()
+        # Imported experiences are never auto-injected or auto-confirmed.
+        self.evolve_json("workstream", "create", "Imp Ctx", "--key", "imp-ctx",
+                         "--objective", "Imported context", "--session", "ses_imp", env_extra=env_extra)
+        ctx = self.evolve_json("_context", "--session", "ses_imp", "--mode", "first",
+                               "--query", "imp-ctx", env_extra=env_extra)
+        self.assertEqual(ctx["lessons"], {"confirmed": [], "disputed": [], "candidate_count": 0})
+        self.assertNotIn("Remote", ctx["block"])
+        self.assertNotIn("Valid imported", ctx["block"])
+        self.assertEqual(self.evolve_json("learn", "candidates", env_extra=env_extra), [])
+        refl = self.evolve_json("reflect", "--session", "ses_imp", "--cwd", str(self.work), env_extra=env_extra)
+        self.assertEqual(refl["created"], [])
+        # Idempotent re-import via import hash.
+        imp2 = self.evolve_json("import-experiences", str(bundle_file), env_extra=env_extra)
+        self.assertEqual(imp2["imported"], 0)
+        self.assertEqual(imp2["ids"], [])
+        self.assertEqual(imp2["skipped"], 3)
+        conn = sqlite3.connect(str(fresh / "evolve.db"))
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM experiences").fetchone()[0], 2)
+        conn.close()
+        # Explicit local CLI verification marks it verified, but still creates no rule/pref/context hint.
+        verified = self.evolve_json("experience", "verify", str(imported_id), "--note", "locally reviewed",
+                                    env_extra=env_extra)
+        self.assertEqual(verified["trust"], "local_verified")
+        conn = sqlite3.connect(str(fresh / "evolve.db"))
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM sync_operations").fetchone()[0], 0)
+        conn.close()
+        prefs = json.loads(self.memo("pref", "list", "--json", "--cwd", str(self.work)).stdout)["preferences"]
+        self.assertEqual(prefs, [])
+        ctx2 = self.evolve_json("_context", "--session", "ses_imp2", "--mode", "first",
+                                "--query", "imp-ctx", env_extra=env_extra)
+        self.assertNotIn("Remote", ctx2["block"])
+        self.assertNotIn("Valid imported", ctx2["block"])
+        prof = self.evolve_json("profile", cwd=self.work, env_extra=env_extra)
+        self.assertEqual(prof["experiences"], {"total": 2, "local_verified": 1, "untrusted": 1})
+        bad_file = self.root / "bad-exp.json"
+        bad_file.write_text("{not json", encoding="utf-8")
+        self.evolve("import-experiences", str(bad_file), expect=1, env_extra=env_extra)
+        # Regular full backup export/import includes experiences too.
+        full_file = self.root / "phase5-full.jsonl"
+        full_file.write_text(self.evolve("export").stdout, encoding="utf-8")
+        fresh2 = self.root / "fresh-phase5-full"
+        fresh2.mkdir()
+        imp_full = self.evolve("import", str(full_file), "--json", env_extra={"EVOLVE_HOME": str(fresh2)})
+        self.assertGreaterEqual(json.loads(imp_full.stdout)["imported"]["experiences"], 1)
+        listed2 = self.evolve_json("experience", "list", env_extra={"EVOLVE_HOME": str(fresh2)})
+        self.assertEqual(len(listed2), 1)
+        self.assertEqual(listed2[0]["id"], local["id"])
 
 
 if __name__ == "__main__":
