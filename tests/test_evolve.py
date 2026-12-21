@@ -7,6 +7,7 @@ never touch the real stores.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -1137,24 +1138,23 @@ class Phase2Tests(EvolveTestBase):
 
     def test_schema_v3_migration_enriches_initial_profile(self) -> None:
         conn = ev.connect()
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
-        for table in ("feedback", "lessons", "lesson_evidence"):
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+        for table in ("feedback", "lessons", "lesson_evidence", "strategies", "evaluations"):
             self.assertIsNotNone(conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone())
         self.assertEqual(json.loads(conn.execute(
             "SELECT profile_json FROM identity_versions WHERE version=1"
         ).fetchone()[0])["identity"]["name"], "Evolve")
-        # Simulate a pre-v3 database: drop the v3 tables, lower user_version and reset the v1 profile.
-        conn.execute("DROP TABLE lesson_evidence")
-        conn.execute("DROP TABLE lessons")
-        conn.execute("DROP TABLE feedback")
+        # Simulate a pre-v3 database: drop the v3/v4 tables, lower user_version and reset the v1 profile.
+        for table in ("evaluations", "strategies", "lesson_evidence", "lessons", "feedback"):
+            conn.execute(f"DROP TABLE {table}")
         conn.execute("PRAGMA user_version=2")
         conn.execute("UPDATE identity_versions SET profile_json='{\"rules\": []}' WHERE version=1")
         conn.close()
         conn2 = ev.connect()
-        self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], 3)
-        for table in ("feedback", "lessons", "lesson_evidence"):
+        self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], 4)
+        for table in ("feedback", "lessons", "lesson_evidence", "strategies", "evaluations"):
             self.assertIsNotNone(conn2.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone())
@@ -1165,6 +1165,19 @@ class Phase2Tests(EvolveTestBase):
         self.assertEqual(profile["identity"]["properties"], ev.DEFAULT_IDENTITY_PROPERTIES)
         self.assertEqual(profile["rules"], [])
         conn2.close()
+        # Simulate a v3 database without the v4 strategy/evaluation tables.
+        conn3 = ev.connect()
+        conn3.execute("DROP TABLE evaluations")
+        conn3.execute("DROP TABLE strategies")
+        conn3.execute("PRAGMA user_version=3")
+        conn3.close()
+        conn4 = ev.connect()
+        self.assertEqual(conn4.execute("PRAGMA user_version").fetchone()[0], 4)
+        for table in ("strategies", "evaluations"):
+            self.assertIsNotNone(conn4.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone())
+        conn4.close()
 
     def test_understanding_cli_context_profile_history(self) -> None:
         empty = self.evolve_json("understanding", "show", cwd=self.work)
@@ -1993,6 +2006,332 @@ class Phase3Tests(EvolveTestBase):
         self.assertIn("Confirmed lessons:", ctx_off["block"])
         self.assertIn("Disputed lesson", ctx_off["block"])
         self.evolve_json("learning", "on")
+
+
+class Phase4Tests(EvolveTestBase):
+    def _add_minimal_change(self, *, extra: list[str] | None = None) -> dict:
+        return self.evolve_json(
+            "strategies", "add", "minimal-change", "--task-class", "bugfix-isolated",
+            "--hint", "Locate related files, minimal change, targeted tests.",
+            "--when", "isolated_bug", "--when", "stable_architecture",
+            "--avoid", "systemic_design_problem", *(extra or []),
+        )
+
+    def _tag(self, session: str, task_class: str | None = "bugfix-isolated", **signals) -> dict:
+        args = ["tag_task", "--session", session, "--task-class", task_class or "bugfix-isolated"]
+        for k, v in signals.items():
+            args += ["--signal", f"{k}={str(v).lower()}"]
+        return self.evolve_json(*args)
+
+    def test_strategy_add_show_conditional_selection_and_deterministic_arm(self) -> None:
+        added = self._add_minimal_change()
+        self.assertEqual(added["key"], "minimal-change")
+        self.assertEqual(added["version"], 1)
+        self.assertEqual(added["status"], "candidate")
+        self.assertEqual(added["applicable_when"], ["isolated_bug", "stable_architecture"])
+        self.assertEqual(added["avoid_when"], ["systemic_design_problem"])
+        listed = self.evolve_json("strategies", "list", "--key", "minimal-change")
+        self.assertEqual(len(listed), 1)
+        shown = self.evolve_json("strategies", "show", "minimal-change")
+        self.assertEqual(shown["latest"]["version"], 1)
+        self.assertIsNone(shown["active"])
+        self.assertIsNone(shown["experiment"])
+        exp = self.evolve_json("strategies", "experiment", "start", "minimal-change",
+                               "--ratio", "1.0", "--salt", "fixed-salt")
+        self.assertEqual(exp["status"], "experiment")
+        self.assertEqual(exp["config"]["experiment"]["ratio"], 1.0)
+        self.assertEqual(exp["config"]["experiment"]["salt"], "fixed-salt")
+        # Missing task_class -> no assignment / no hint.
+        ctx0 = self.evolve_json("_context", "--session", "ses_p4_none", "--mode", "first",
+                                "--query", "p4")
+        self.assertEqual(ctx0["block"], "")
+        self.assertEqual(ctx0["strategy"]["assignments"], [])
+        # Wrong task class -> no participation even if signals match.
+        self._tag("ses_p4_wrong", "feature-broad", isolated_bug=True, stable_architecture=True)
+        ctx_wrong = self.evolve_json("_context", "--session", "ses_p4_wrong", "--mode", "first")
+        self.assertNotIn("Strategy hint", ctx_wrong["block"])
+        # Missing applicable_when signal -> no participation.
+        self._tag("ses_p4_missing", isolated_bug=True)
+        ctx_missing = self.evolve_json("_context", "--session", "ses_p4_missing", "--mode", "first")
+        self.assertNotIn("Strategy hint", ctx_missing["block"])
+        # avoid_when true blocks participation.
+        self._tag("ses_p4_avoid", isolated_bug=True, stable_architecture=True,
+                  systemic_design_problem=True)
+        ctx_avoid = self.evolve_json("_context", "--session", "ses_p4_avoid", "--mode", "first")
+        self.assertNotIn("Strategy hint", ctx_avoid["block"])
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM evaluations").fetchone()["n"], 0)
+        conn.close()
+        # All conditions satisfied -> candidate arm -> hint line within 400 chars and evaluation row.
+        self._tag("ses_p4_good", isolated_bug=True, stable_architecture=True)
+        ctx = self.evolve_json("_context", "--session", "ses_p4_good", "--mode", "first")
+        hint = ("Strategy hint (experiment): Locate related files, minimal change, targeted tests. "
+                "Applies when isolated_bug, stable_architecture; avoid systemic_design_problem")
+        self.assertIn(hint, ctx["block"])
+        hint_line = next(line for line in ctx["block"].splitlines() if line.startswith("Strategy hint"))
+        self.assertLessEqual(len(hint_line), 400)
+        self.assertEqual(ctx["strategy"]["assignments"][0]["arm"], "candidate")
+        self.assertTrue(ctx["strategy"]["assignments"][0]["experiment"])
+        conn = self.db()
+        erow = conn.execute("SELECT * FROM evaluations WHERE session_id='ses_p4_good'").fetchone()
+        self.assertEqual(erow["arm"], "candidate")
+        self.assertEqual(erow["task_class"], "bugfix-isolated")
+        sig = json.loads(erow["signals_json"])
+        self.assertTrue(sig["isolated_bug"] and sig["stable_architecture"])
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE type='strategy.assigned' AND session_id='ses_p4_good'"
+        ).fetchone()["n"], 1)
+        conn.close()
+        # Same session is assigned exactly once and keeps the same arm.
+        ctx_again = self.evolve_json("_context", "--session", "ses_p4_good", "--mode", "first")
+        self.assertIn(hint, ctx_again["block"])
+        self.assertEqual(len(ctx_again["strategy"]["assignments"]), 1)
+        conn = self.db()
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM evaluations WHERE session_id='ses_p4_good'").fetchone()["n"], 1)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE type='strategy.assigned' AND session_id='ses_p4_good'"
+        ).fetchone()["n"], 1)
+        conn.close()
+        # Deterministic arm formula with ratio 0.5.
+        self.evolve_json("strategies", "experiment", "stop", "minimal-change")
+        stopped = self.evolve_json("strategies", "experiment", "start", "minimal-change",
+                                   "--ratio", "0.5", "--salt", "det-salt")
+        self.assertEqual(stopped["status"], "experiment")
+        for sid in ("ses_p4_det_a", "ses_p4_det_b"):
+            self._tag(sid, isolated_bug=True, stable_architecture=True)
+            expected = "candidate" if (int(hashlib.sha256(
+                f"{sid}:minimal-change:det-salt".encode()).hexdigest(), 16) % 100) < 50 else "control"
+            out = self.evolve_json("_context", "--session", sid, "--mode", "first")
+            conn = self.db()
+            row = conn.execute("SELECT arm FROM evaluations WHERE session_id=?", (sid,)).fetchone()
+            conn.close()
+            self.assertEqual(row["arm"], expected)
+            if expected == "candidate":
+                self.assertIn("Strategy hint (experiment):", out["block"])
+            else:
+                self.assertNotIn("Strategy hint", out["block"])
+        # experiment stop returns candidate -> no further hints.
+        stopped2 = self.evolve_json("strategies", "experiment", "stop", "minimal-change")
+        self.assertEqual(stopped2["status"], "candidate")
+        self._tag("ses_p4_after_stop", isolated_bug=True, stable_architecture=True)
+        ctx_stop = self.evolve_json("_context", "--session", "ses_p4_after_stop", "--mode", "first")
+        self.assertNotIn("Strategy hint", ctx_stop["block"])
+
+    def test_promote_rollback_and_active_hint_lifecycle(self) -> None:
+        self._add_minimal_change()
+        self.evolve_json("strategies", "experiment", "start", "minimal-change",
+                         "--ratio", "1.0", "--salt", "promote-salt")
+        promoted = self.evolve_json("strategies", "promote", "minimal-change")
+        self.assertEqual(promoted["strategy"]["status"], "active")
+        self.assertIsNone(promoted["previous_active_version"])
+        self._tag("ses_promoted", isolated_bug=True, stable_architecture=True)
+        ctx = self.evolve_json("_context", "--session", "ses_promoted", "--mode", "first")
+        self.assertIn("Strategy hint: Locate related files, minimal change, targeted tests.", ctx["block"])
+        self.assertNotIn("Strategy hint (experiment):", ctx["block"])
+        conn = self.db()
+        erow = conn.execute("SELECT * FROM evaluations WHERE session_id='ses_promoted'").fetchone()
+        self.assertEqual(erow["arm"], "none")
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE type='strategy.promoted'").fetchone()["n"], 1)
+        conn.close()
+        # Add v2, experiment, promote v2, then rollback restores v1.
+        v2 = self.evolve_json("strategies", "add", "minimal-change", "--task-class", "bugfix-isolated",
+                              "--hint", "V2 hint.", "--when", "isolated_bug")
+        self.assertEqual(v2["version"], 2)
+        self.evolve_json("strategies", "experiment", "start", "minimal-change",
+                         "--ratio", "1.0", "--salt", "v2-salt")
+        self._tag("ses_v2", isolated_bug=True, stable_architecture=True)
+        ctx_v2 = self.evolve_json("_context", "--session", "ses_v2", "--mode", "first")
+        self.assertIn("Strategy hint (experiment): V2 hint.", ctx_v2["block"])
+        promoted2 = self.evolve_json("strategies", "promote", "minimal-change")
+        self.assertEqual(promoted2["strategy"]["version"], 2)
+        self.assertEqual(promoted2["strategy"]["status"], "active")
+        self.assertEqual(promoted2["previous_active_version"], 1)
+        shown = self.evolve_json("strategies", "show", "minimal-change")
+        self.assertEqual(shown["active"]["version"], 2)
+        self.assertEqual(next(v for v in shown["versions"] if v["version"] == 1)["status"], "retired")
+        self._tag("ses_v2_active", isolated_bug=True, stable_architecture=True)
+        ctx_active2 = self.evolve_json("_context", "--session", "ses_v2_active", "--mode", "first")
+        self.assertIn("Strategy hint: V2 hint.", ctx_active2["block"])
+        self.assertNotIn("Strategy hint (experiment):", ctx_active2["block"])
+        rolled = self.evolve_json("strategies", "rollback", "minimal-change")
+        self.assertEqual(rolled["action"], "promote_rolled_back")
+        self.assertEqual(rolled["from_version"], 2)
+        self.assertEqual(rolled["to_version"], 1)
+        self.assertEqual(rolled["active"]["version"], 1)
+        self._tag("ses_v1_restored", isolated_bug=True, stable_architecture=True)
+        ctx_v1 = self.evolve_json("_context", "--session", "ses_v1_restored", "--mode", "first")
+        self.assertIn("Strategy hint: Locate related files, minimal change, targeted tests.", ctx_v1["block"])
+        # Rolling back again removes the last active hint (no previous active version).
+        rolled2 = self.evolve_json("strategies", "rollback", "minimal-change")
+        self.assertEqual(rolled2["action"], "promote_rolled_back")
+        self.assertIsNone(rolled2["to_version"])
+        self.assertIsNone(rolled2["active"])
+        self._tag("ses_no_hint", isolated_bug=True, stable_architecture=True)
+        ctx_none = self.evolve_json("_context", "--session", "ses_no_hint", "--mode", "first")
+        self.assertNotIn("Strategy hint", ctx_none["block"])
+        # experiment stop path leaves candidate (no active hint)
+        self.evolve_json("strategies", "add", "minimal-change", "--task-class", "bugfix-isolated",
+                         "--hint", "V3 hint.", "--when", "isolated_bug")
+        self.evolve_json("strategies", "experiment", "start", "minimal-change",
+                         "--ratio", "1.0", "--salt", "v3-salt")
+        stop = self.evolve_json("strategies", "experiment", "stop", "minimal-change")
+        self.assertEqual(stop["status"], "candidate")
+        conn = self.db()
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE type='strategy.promoted'").fetchone()["n"], 2)
+        self.assertGreaterEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE type='strategy.rolled_back'").fetchone()["n"], 3)
+        conn.close()
+
+    def test_evaluation_metrics_report_and_evaluate(self) -> None:
+        self._add_minimal_change()
+        self.evolve_json("strategies", "experiment", "start", "minimal-change",
+                         "--ratio", "0.5", "--salt", "report-salt-1")
+        selected: dict[str, str] = {}
+        for i in range(200):
+            sid = f"ses_ab_{i}"
+            arm = "candidate" if (int(hashlib.sha256(
+                f"{sid}:minimal-change:report-salt-1".encode()).hexdigest(), 16) % 100) < 50 else "control"
+            if arm not in selected:
+                selected[arm] = sid
+            if len(selected) == 2:
+                break
+        cand_sid, ctrl_sid = selected["candidate"], selected["control"]
+        self._tag(cand_sid, isolated_bug=True, stable_architecture=True)
+        self._tag(ctrl_sid, isolated_bug=True, stable_architecture=True)
+        ctx_c = self.evolve_json("_context", "--session", cand_sid, "--mode", "first")
+        ctx_k = self.evolve_json("_context", "--session", ctrl_sid, "--mode", "first")
+        self.assertIn("Strategy hint (experiment):", ctx_c["block"])
+        self.assertNotIn("Strategy hint", ctx_k["block"])
+        conn = self.db()
+        ec = conn.execute("SELECT * FROM evaluations WHERE session_id=?", (cand_sid,)).fetchone()
+        ek = conn.execute("SELECT * FROM evaluations WHERE session_id=?", (ctrl_sid,)).fetchone()
+        self.assertEqual(ec["arm"], "candidate")
+        self.assertEqual(ek["arm"], "control")
+        conn.close()
+        # Events drive metrics updated on snapshot: negative feedback + rewind.undo on candidate session.
+        self.evolve_json("feedback", "add", "--category", "scope_selection", "--signal", "negative",
+                         "--reason", "minimal-change", "--summary", "Too broad",
+                         "--session", cand_sid, "--task-id", "F1")
+        self.evolve("_ingest", input_text=json.dumps({
+            "stream": "evidence", "type": "rewind.undo", "ts": time.time(), "session_id": cand_sid,
+            "source_event_id": "p4-rewind-1", "payload": {"action": "undo"}}) + "\n")
+        self.evolve_json("snapshot", "--session", cand_sid, "--cwd", str(self.work))
+        conn = self.db()
+        metrics = json.loads(conn.execute(
+            "SELECT metrics_json FROM evaluations WHERE session_id=?", (cand_sid,)).fetchone()[0])
+        for key in ("user_corrections", "rewind_undo_count", "tool_errors", "files_changed",
+                    "checkpoints", "duration_seconds", "context_chars", "friction_score",
+                    "friction_components"):
+            self.assertIn(key, metrics)
+        self.assertEqual(metrics["user_corrections"], 1)
+        self.assertEqual(metrics["rewind_undo_count"], 1)
+        self.assertGreaterEqual(metrics["friction_score"], 18)
+        self.assertGreater(metrics["context_chars"], 0)
+        conn.close()
+        success = self.evolve_json("evaluate", cand_sid, "--success", "--note", "Fixed bug cleanly")
+        self.assertEqual(success["outcome"], "success")
+        self.assertEqual(success["updated"], 1)
+        self.assertEqual(success["evaluations"][0]["metrics"]["explicit_outcome"], "success")
+        failure = self.evolve_json("evaluate", ctrl_sid, "--failure")
+        self.assertEqual(failure["outcome"], "failure")
+        conn = self.db()
+        self.assertEqual(conn.execute(
+            "SELECT verified_outcomes FROM strategies WHERE key='minimal-change'").fetchone()[0], 1)
+        conn.close()
+        rep = self.evolve_json("strategies", "report", "--min-sample", "1")
+        self.assertEqual(rep["min_sample"], 1)
+        self.assertEqual(rep["summary"]["strategies"], 1)
+        s = rep["strategies"][0]
+        self.assertEqual(s["key"], "minimal-change")
+        self.assertFalse(s["small_sample"])
+        self.assertEqual(s["arms"]["candidate"]["n"], 1)
+        self.assertEqual(s["arms"]["candidate"]["outcomes"]["success"], 1)
+        self.assertEqual(s["arms"]["candidate"]["success_rate"], 1.0)
+        self.assertEqual(s["arms"]["candidate"]["metrics"]["friction_score"]["avg"],
+                         float(metrics["friction_score"]))
+        self.assertEqual(s["arms"]["control"]["n"], 1)
+        self.assertEqual(s["arms"]["control"]["outcomes"]["failure"], 1)
+        self.assertEqual(s["arms"]["control"]["success_rate"], 0.0)
+        self.assertTrue(s["by_context"])
+        self.assertEqual(s["by_context"][0]["task_class"], "bugfix-isolated")
+        self.assertIn("candidate", s["by_context"][0]["arms"])
+        self.assertIn("control", s["by_context"][0]["arms"])
+        self.assertFalse(s["by_context"][0]["small_sample"])
+        rep_default = self.evolve_json("strategies", "report")
+        self.assertTrue(rep_default["strategies"][0]["small_sample"])
+        self.assertTrue(rep_default["strategies"][0]["by_context"][0]["small_sample"])
+        rep_key = self.evolve_json("strategies", "report", "--key", "other-key")
+        self.assertEqual(rep_key["strategies"], [])
+        human = self.evolve("strategies", "report", "--min-sample", "1")
+        self.assertIn("Strategy report", human.stdout)
+        self.assertIn("minimal-change v1", human.stdout)
+        self.assertIn("candidate: n=1", human.stdout)
+        self.assertIn("control: n=1", human.stdout)
+        # evaluate a session without any strategy records arm=none row and updates in place
+        self.evolve_json("session", "update", "--session", "ses_eval_none", "--objective", "No strategy")
+        ev1 = self.evolve_json("evaluate", "ses_eval_none", "--success")
+        self.assertEqual(ev1["evaluations"][0]["arm"], "none")
+        self.assertIsNone(ev1["evaluations"][0]["strategy_id"])
+        ev2 = self.evolve_json("evaluate", "ses_eval_none", "--failure", "--note", "Changed to failure")
+        self.assertEqual(ev2["evaluations"][0]["outcome"], "failure")
+        conn = self.db()
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM evaluations WHERE session_id='ses_eval_none'").fetchone()["n"], 1)
+        conn.close()
+
+    def test_tag_task_auto_signal_forget_export_import(self) -> None:
+        self.evolve_json("workstream", "create", "Auto WS", "--key", "auto-ws",
+                         "--objective", "Auto signals", "--session", "ses_auto_1")
+        for i in (1, 2):
+            self.evolve("_ingest", input_text=json.dumps({
+                "stream": "evidence", "type": "rewind.undo", "ts": time.time(),
+                "session_id": "ses_auto_1", "source_event_id": f"auto-rw-{i}",
+                "payload": {"action": "undo"}}) + "\n")
+        tagged = self.evolve_json("tag_task", "--session", "ses_auto_1", "--task-class", "bugfix-isolated",
+                                  "--signals-json", json.dumps({"isolated_bug": True}))
+        self.assertTrue(tagged["auto_signals"]["repeated_patch_failures"])
+        self.assertTrue(tagged["signals"]["repeated_patch_failures"])
+        self.assertTrue(tagged["signals"]["isolated_bug"])
+        conn = self.db()
+        stored = json.loads(conn.execute(
+            "SELECT task_signals_json FROM sessions WHERE id='ses_auto_1'").fetchone()[0])
+        self.assertTrue(stored["repeated_patch_failures"])
+        conn.close()
+        self.evolve("tag_task", "--session", "ses_auto_bad", "--task-class", "Bad Class!", expect=1)
+        # export/import includes strategies and evaluations
+        self._add_minimal_change()
+        self.evolve_json("strategies", "experiment", "start", "minimal-change",
+                         "--ratio", "1.0", "--salt", "export-salt")
+        self._tag("ses_p4_exp", isolated_bug=True, stable_architecture=True)
+        self.evolve_json("_context", "--session", "ses_p4_exp", "--mode", "first")
+        self.evolve_json("evaluate", "ses_p4_exp", "--success")
+        export_file = self.root / "phase4-export.jsonl"
+        export_file.write_text(self.evolve("export").stdout, encoding="utf-8")
+        fresh = self.root / "fresh-phase4"
+        fresh.mkdir()
+        imp = self.evolve("import", str(export_file), "--json", env_extra={"EVOLVE_HOME": str(fresh)})
+        imp_data = json.loads(imp.stdout)
+        self.assertGreaterEqual(imp_data["imported"]["strategies"], 1)
+        self.assertGreaterEqual(imp_data["imported"]["evaluations"], 1)
+        strat = self.evolve_json("strategies", "list", env_extra={"EVOLVE_HOME": str(fresh)})
+        self.assertEqual(strat[0]["key"], "minimal-change")
+        # forget --session removes its evaluation, but root strategy remains
+        forgotten = self.evolve_json("forget", "--session", "ses_p4_exp")
+        self.assertGreaterEqual(forgotten["forgot"]["evaluations"], 1)
+        conn = self.db()
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) AS n FROM evaluations WHERE session_id='ses_p4_exp'").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM strategies").fetchone()["n"], 1)
+        conn.close()
+        # forget --all wipes strategies and evaluations too
+        self.evolve_json("forget", "--all")
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM strategies").fetchone()["n"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM evaluations").fetchone()["n"], 0)
+        conn.close()
 
 
 if __name__ == "__main__":

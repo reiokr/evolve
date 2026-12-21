@@ -193,7 +193,7 @@ describe("registration", () => {
     for (const action of [
       "get_identity", "get_context", "get_project_state", "get_session_resume", "get_decisions",
       "start_workstream", "attach_workstream", "update_workstream", "record_decision", "update_session_state",
-      "record_feedback", "get_evolution_report",
+      "record_feedback", "get_evolution_report", "tag_task",
     ]) {
       expect(schema.properties.action.enum).toContain(action);
     }
@@ -561,6 +561,9 @@ describe("evolve tool", () => {
     expect((await evolveTool.execute({ action: "update_workstream", workstream: "x" }, ctx)).content).toContain("needs at least one");
     expect((await evolveTool.execute({ action: "record_decision" }, ctx)).content).toContain('requires "decision"');
     expect((await evolveTool.execute({ action: "update_session_state" }, ctx)).content).toContain("needs at least one");
+    expect((await evolveTool.execute({ action: "tag_task" }, ctx)).content).toContain('requires "task_class"');
+    expect((await evolveTool.execute({ action: "tag_task", task_class: "bugfix-isolated", signals: "bad" }, ctx)).content)
+      .toContain('requires "signals" to be an object');
   });
 
   test("workstream, decision, state and read actions round-trip", async () => {
@@ -611,6 +614,18 @@ describe("evolve tool", () => {
     }, ctx);
     expect(r8.metadata.exitCode).toBe(0);
     expect(r8.content).toContain("updated session ses_tool");
+
+    const r8b = await evolveTool.execute({
+      action: "tag_task", task_class: "bugfix-isolated",
+      signals: { isolated_bug: true, stable_architecture: true },
+    }, ctx);
+    expect(r8b.metadata.exitCode).toBe(0);
+    expect(r8b.content).toContain("tagged session ses_tool");
+    const tagRow = queryAll("SELECT task_class, task_signals_json FROM sessions WHERE id='ses_tool'")[0];
+    expect(tagRow.task_class).toBe("bugfix-isolated");
+    const tagSignals = JSON.parse(tagRow.task_signals_json);
+    expect(tagSignals.isolated_bug).toBe(true);
+    expect(tagSignals.stable_architecture).toBe(true);
 
     const r9 = await evolveTool.execute({ action: "get_project_state" }, ctx);
     expect(r9.metadata.exitCode).toBe(0);

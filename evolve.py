@@ -457,6 +457,43 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_le_confirmation
     ON lesson_evidence(lesson_id) WHERE kind='user_confirmation';
 CREATE INDEX IF NOT EXISTS idx_le_lesson_effect ON lesson_evidence(lesson_id, effect);
 
+CREATE TABLE IF NOT EXISTS strategies (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    key                     TEXT NOT NULL,
+    version                 INTEGER NOT NULL,
+    task_class              TEXT NOT NULL,
+    hint_text               TEXT NOT NULL,
+    applicable_when_json    TEXT NOT NULL DEFAULT '[]',
+    avoid_when_json         TEXT NOT NULL DEFAULT '[]',
+    status                  TEXT NOT NULL DEFAULT 'candidate'
+                            CHECK (status IN ('candidate','experiment','active','retired')),
+    verified_outcomes       INTEGER NOT NULL DEFAULT 0,
+    config_json             TEXT NOT NULL DEFAULT '{}',
+    created_ts              REAL NOT NULL,
+    updated_ts              REAL NOT NULL,
+    UNIQUE(key, version)
+);
+CREATE INDEX IF NOT EXISTS idx_strategies_key_status ON strategies(key, status);
+
+CREATE TABLE IF NOT EXISTS evaluations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT NOT NULL,
+    project_id      INTEGER,
+    workstream_id   INTEGER,
+    strategy_id     INTEGER REFERENCES strategies(id),
+    arm             TEXT NOT NULL CHECK (arm IN ('control','candidate','none')),
+    task_class      TEXT,
+    signals_json    TEXT NOT NULL DEFAULT '{}',
+    metrics_json    TEXT NOT NULL DEFAULT '{}',
+    outcome         TEXT CHECK (outcome IN ('success','failure','unknown')),
+    note            TEXT,
+    created_ts      REAL NOT NULL,
+    updated_ts      REAL NOT NULL,
+    UNIQUE(session_id, strategy_id)
+);
+CREATE INDEX IF NOT EXISTS idx_evaluations_strategy ON evaluations(strategy_id, arm);
+CREATE INDEX IF NOT EXISTS idx_evaluations_project ON evaluations(project_id, created_ts);
+
 CREATE TABLE IF NOT EXISTS events (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     ts              REAL NOT NULL,
@@ -533,8 +570,8 @@ CREATE TABLE IF NOT EXISTS settings (
 _SCHEMA_OBJECTS = (
     "identities", "identity_versions", "projects", "workstreams", "sessions",
     "session_snapshots", "decisions", "feedback", "lessons", "lesson_evidence",
-    "events", "telemetry", "sync_operations", "project_understanding",
-    "project_understanding_versions", "settings",
+    "strategies", "evaluations", "events", "telemetry", "sync_operations",
+    "project_understanding", "project_understanding_versions", "settings",
 )
 
 
@@ -557,7 +594,7 @@ def _schema_ready(conn: sqlite3.Connection) -> bool:
                            % ",".join("?" for _ in _SCHEMA_OBJECTS), _SCHEMA_OBJECTS).fetchone()
         if int(row["n"]) != len(_SCHEMA_OBJECTS):
             return False
-        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 3:
+        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 4:
             return False
         return not _missing_snapshot_columns(conn)
     except sqlite3.Error:
@@ -636,7 +673,7 @@ def _initialize_db(conn: sqlite3.Connection) -> None:
                          PRIMARY_IDENTITY, legacy_profile,
                          json.dumps({"rules": []}), json.dumps({"rules": []}, ensure_ascii=False, separators=(",", ":"))),
                     )
-                conn.execute("PRAGMA user_version=3")
+                conn.execute("PRAGMA user_version=4")
                 return
             except sqlite3.OperationalError as exc:
                 msg = str(exc).lower()
@@ -1758,6 +1795,7 @@ def write_snapshot(conn: sqlite3.Connection, session_id: str, cwd: str | None, t
                 (ts, session_id, project_id, "snapshot.skipped",
                  safe_payload_json({"snapshot_id": latest["id"], "trigger": trigger, "source": source})),
             )
+            _update_evaluations_for_session(conn, session_id, ts, rw=rw)
             return {"skipped": "unchanged", "snapshot": snapshot_dict(latest), "trigger": trigger}
 
         cur = conn.execute(
@@ -1810,6 +1848,7 @@ def write_snapshot(conn: sqlite3.Connection, session_id: str, cwd: str | None, t
              safe_payload_json({"snapshot_id": snapshot_id, "trigger": trigger, "source": source,
                                 "workstream_id": workstream_id})),
         )
+        _update_evaluations_for_session(conn, session_id, ts, rw=rw)
         row = conn.execute("SELECT * FROM session_snapshots WHERE id=?", (snapshot_id,)).fetchone()
         return {"skipped": None, "snapshot": snapshot_dict(row), "trigger": trigger}
 
@@ -2033,10 +2072,12 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
             "workstream": None, "attached": False, "auto_attached": False,
             "candidates": [], "snapshot": None, "trust": None, "decisions": [],
             "lessons": {"confirmed": [], "disputed": [], "candidate_count": 0},
+            "strategy": {"assignments": [], "hints": []},
             "items": [], "disabled": True,
         }
 
-    # Phase A: ensure project/session, maybe auto-attach workstream, commit.
+    # Phase A: ensure project/session, maybe auto-attach workstream, assign strategies, commit.
+    strategy_ctx: dict[str, Any] = {"assignments": [], "hints": []}
     with write_txn(conn):
         project = ensure_project(conn, cwd, now)
         sess = get_session(conn, session_id)
@@ -2053,6 +2094,11 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
         candidates_rows = picked["candidates"]
         auto_attached = bool(picked["auto"])
         attached = bool(picked["attached"])
+        sess_latest = get_session(conn, session_id)
+        if sess_latest is not None:
+            strategy_ctx = _assign_strategies_for_session(
+                conn, sess_latest, project_id, now, allow_new=(mode == "first")
+            )
 
     # Phase B: read data + compute trust (no write lock held).
     session_row = get_session(conn, session_id)
@@ -2165,6 +2211,10 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
         lines.append({"text": "Decisions: " + "; ".join(parts), "priority": 4,
                       "kind": "content", "item": "decisions", "truncatable": True})
 
+    for hint_line in strategy_ctx.get("hints") or []:
+        lines.append({"text": hint_line, "priority": 5, "kind": "content", "item": "strategy",
+                      "truncatable": False})
+
     if lesson_confirmed:
         parts = [sanitize_text(r["statement"], 140, collapse=True) for r in lesson_confirmed]
         parts = [p for p in parts if p]
@@ -2206,6 +2256,7 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
                           "statement": r["statement"]} for r in lesson_disputed],
             "candidate_count": lesson_candidate_count,
         },
+        "strategy": strategy_ctx,
         "items": selected_items,
     }
 
@@ -2826,6 +2877,383 @@ def _lesson_op_version_tag(conn: sqlite3.Connection, lesson_id: int) -> int:
     return mx + 1
 
 
+# --------------------------------------------------------------------------- phase 4 helpers (strategies/evaluations)
+
+
+STRATEGY_STATUSES = ("candidate", "experiment", "active", "retired")
+DEFAULT_STRATEGY_MIN_SAMPLE = 8
+
+
+def _normalize_task_class(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        raise EvolveError("task_class must not be empty")
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,59}$", s):
+        raise EvolveError("invalid task_class: use lowercase [a-z0-9_-], max 60 chars")
+    return s
+
+
+def _normalize_signal_name(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        raise EvolveError("signal name must not be empty")
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,59}$", s):
+        raise EvolveError(f"invalid signal name {raw!r}: use lowercase [a-z0-9_-], max 60 chars")
+    return s
+
+
+def _signal_truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
+def _parse_signal_args(raw_signals: list[str] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for item in raw_signals or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            key = _normalize_signal_name(k)
+            out[key] = _signal_truthy(v)
+        else:
+            out[_normalize_signal_name(item)] = True
+    return out
+
+
+def strategy_dict(row: sqlite3.Row) -> dict[str, Any]:
+    when = _loads_json(row["applicable_when_json"], [])
+    avoid = _loads_json(row["avoid_when_json"], [])
+    config = _loads_json(row["config_json"], {})
+    return {
+        "id": int(row["id"]),
+        "key": row["key"],
+        "version": int(row["version"]),
+        "task_class": row["task_class"],
+        "hint_text": row["hint_text"],
+        "applicable_when": when if isinstance(when, list) else [],
+        "avoid_when": avoid if isinstance(avoid, list) else [],
+        "status": row["status"],
+        "verified_outcomes": int(row["verified_outcomes"]),
+        "config": config if isinstance(config, dict) else {},
+        "created_ts": row["created_ts"],
+        "updated_ts": row["updated_ts"],
+    }
+
+
+def evaluation_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "session_id": row["session_id"],
+        "project_id": row["project_id"],
+        "workstream_id": row["workstream_id"],
+        "strategy_id": row["strategy_id"],
+        "arm": row["arm"],
+        "task_class": row["task_class"],
+        "signals": _loads_json(row["signals_json"], {}),
+        "metrics": _loads_json(row["metrics_json"], {}),
+        "outcome": row["outcome"],
+        "note": row["note"],
+        "created_ts": row["created_ts"],
+        "updated_ts": row["updated_ts"],
+    }
+
+
+def _derive_auto_task_signals(conn: sqlite3.Connection, session_row: sqlite3.Row, now: float) -> dict[str, bool]:
+    ws_id = session_row["workstream_id"]
+    if ws_id is None:
+        return {}
+    try:
+        days = float(get_setting(conn, "strategies.auto_signal_days", default=7))
+    except Exception:
+        days = 7.0
+    cut = now - max(1.0, days) * 86400
+    sids = [r["id"] for r in conn.execute(
+        "SELECT id FROM sessions WHERE workstream_id=?", (int(ws_id),)
+    ).fetchall()]
+    if not sids:
+        return {}
+    marks = ",".join("?" for _ in sids)
+    undo = int(conn.execute(
+        f"SELECT COUNT(*) AS n FROM events WHERE type='rewind.undo' AND session_id IN ({marks}) AND ts>=?",
+        (*sids, cut),
+    ).fetchone()["n"])
+    corrections = int(conn.execute(
+        f"SELECT COUNT(*) AS n FROM feedback WHERE source!='auto' AND category!='unclassified'"
+        f" AND signal='negative' AND session_id IN ({marks}) AND ts>=?",
+        (*sids, cut),
+    ).fetchone()["n"])
+    return {"repeated_patch_failures": bool(undo + corrections >= 2)}
+
+
+def _effective_task_signals(conn: sqlite3.Connection, session_row: sqlite3.Row, now: float) -> tuple[dict[str, Any], dict[str, bool]]:
+    stored = _loads_json(session_row["task_signals_json"], {})
+    signals: dict[str, Any] = dict(stored) if isinstance(stored, dict) else {}
+    auto = _derive_auto_task_signals(conn, session_row, now)
+    for k, v in auto.items():
+        if v is True:
+            signals[k] = True
+        elif k not in signals:
+            signals[k] = v
+    return signals, auto
+
+
+def _strategy_applicable(strategy: sqlite3.Row, task_class: str | None,
+                         signals: dict[str, Any]) -> bool:
+    if not task_class or str(task_class).strip().lower() != str(strategy["task_class"]).strip().lower():
+        return False
+    when = _loads_json(strategy["applicable_when_json"], [])
+    avoid = _loads_json(strategy["avoid_when_json"], [])
+    if not isinstance(when, list):
+        when = []
+    if not isinstance(avoid, list):
+        avoid = []
+    if any(not _signal_truthy(signals.get(str(s))) for s in when):
+        return False
+    if any(_signal_truthy(signals.get(str(s))) for s in avoid):
+        return False
+    return True
+
+
+def _strategy_arm(session_id: str, key: str, salt: str, ratio: float) -> str:
+    digest = hashlib.sha256(f"{session_id}:{key}:{salt}".encode("utf-8")).hexdigest()
+    bucket = int(digest, 16) % 100
+    threshold = int(round(float(ratio) * 100))
+    return "candidate" if bucket < threshold else "control"
+
+
+def _strategy_hint_line(strategy: sqlite3.Row | dict[str, Any], experiment: bool) -> str:
+    d = strategy_dict(strategy) if isinstance(strategy, sqlite3.Row) else strategy
+    when = d.get("applicable_when") or []
+    avoid = d.get("avoid_when") or []
+    prefix = "Strategy hint (experiment): " if experiment else "Strategy hint: "
+    cond = f" Applies when {', '.join(when)}" if when else ""
+    avoid_txt = f"; avoid {', '.join(avoid)}" if avoid else ""
+    text = _collapse(prefix + str(d.get("hint_text") or "") + cond + avoid_txt)
+    return _truncate(text, 400)
+
+
+def _evaluation_metrics(conn: sqlite3.Connection, session_id: str, project_id: int | None,
+                        ts: float | None = None, *, rw: dict[str, Any] | None = None) -> dict[str, Any]:
+    ts = ts if ts is not None else now_ts()
+    session = get_session(conn, session_id)
+    comps = _session_friction_components(conn, session_id, None)
+    score = min(100, sum(int(c["score"]) for c in comps.values()))
+    latest = latest_snapshot_for_session(conn, session_id)
+    tool_errors = int(latest["tool_errors"]) if latest is not None else 0
+    files_changed = int(latest["rewind_path_count"]) if latest is not None else 0
+    checkpoints = int((rw or {}).get("checkpoint_count") or 0)
+    if latest is not None and not checkpoints and latest["rewind_last_checkpoint"] is not None:
+        checkpoints = int(latest["rewind_last_checkpoint"] or 0)
+    duration = max(0.0, float(ts) - float(session["created_ts"] or ts)) if session is not None else 0.0
+    context_chars = int(session["context_chars_total"] or 0) if session is not None else 0
+    return {
+        "user_corrections": int(comps["corrections"]["count"]),
+        "rewind_undo_count": int(comps["corrections"]["rewind_undo"]),
+        "tool_errors": tool_errors,
+        "files_changed": files_changed,
+        "checkpoints": checkpoints,
+        "duration_seconds": round(duration, 3),
+        "context_chars": context_chars,
+        "friction_score": score,
+        "friction_components": comps,
+        "computed_ts": ts,
+    }
+
+
+def _update_evaluations_for_session(conn: sqlite3.Connection, session_id: str, ts: float,
+                                    *, rw: dict[str, Any] | None = None) -> int:
+    rows = conn.execute("SELECT * FROM evaluations WHERE session_id=?", (session_id,)).fetchall()
+    if not rows:
+        return 0
+    session = get_session(conn, session_id)
+    project_id = int(session["project_id"]) if session is not None else None
+    base = _evaluation_metrics(conn, session_id, project_id, ts, rw=rw)
+    for r in rows:
+        metrics = dict(base)
+        metrics["explicit_outcome"] = r["outcome"]
+        conn.execute(
+            "UPDATE evaluations SET metrics_json=?, updated_ts=? WHERE id=?",
+            (json.dumps(metrics, ensure_ascii=False, separators=(",", ":")), ts, int(r["id"])),
+        )
+    return len(rows)
+
+
+def _assign_strategies_for_session(conn: sqlite3.Connection, session_row: sqlite3.Row,
+                                   project_id: int, now: float, *, allow_new: bool) -> dict[str, Any]:
+    """Select applicable experiments/active strategies, assign deterministic arm and return hints."""
+    result: dict[str, Any] = {"assignments": [], "hints": []}
+    rows = conn.execute(
+        "SELECT * FROM strategies WHERE status IN ('experiment','active')"
+        " ORDER BY key, CASE WHEN status='experiment' THEN 0 ELSE 1 END, version DESC, id DESC"
+    ).fetchall()
+    selected: dict[str, sqlite3.Row] = {}
+    for r in rows:
+        if r["key"] in selected:
+            continue
+        selected[r["key"]] = r
+    if not selected:
+        return result
+    signals, _auto = _effective_task_signals(conn, session_row, now)
+    session_id = session_row["id"]
+    for key in sorted(selected):
+        strat = selected[key]
+        if not _strategy_applicable(strat, session_row["task_class"], signals):
+            continue
+        is_exp = strat["status"] == "experiment"
+        existing = conn.execute(
+            "SELECT * FROM evaluations WHERE session_id=? AND strategy_id=? LIMIT 1",
+            (session_id, int(strat["id"])),
+        ).fetchone()
+        arm = None
+        if existing is not None:
+            arm = existing["arm"]
+        elif allow_new:
+            if is_exp:
+                cfg = _loads_json(strat["config_json"], {})
+                exp_cfg = cfg.get("experiment") if isinstance(cfg, dict) else {}
+                if not isinstance(exp_cfg, dict):
+                    exp_cfg = {}
+                try:
+                    ratio = float(exp_cfg.get("ratio", 0.5))
+                except Exception:
+                    ratio = 0.5
+                ratio = max(0.0, min(1.0, ratio))
+                salt = str(exp_cfg.get("salt") or "")
+                arm = _strategy_arm(session_id, strat["key"], salt, ratio)
+            else:
+                arm = "none"
+            metrics = _evaluation_metrics(conn, session_id, project_id, now)
+            metrics["explicit_outcome"] = None
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO evaluations(session_id,project_id,workstream_id,strategy_id,"
+                "arm,task_class,signals_json,metrics_json,outcome,created_ts,updated_ts)"
+                " VALUES(?,?,?,?,?,?,?,?,NULL,?,?)",
+                (session_id, project_id, session_row["workstream_id"], int(strat["id"]), arm,
+                 strat["task_class"], json.dumps(signals, ensure_ascii=False, separators=(",", ":")),
+                 json.dumps(metrics, ensure_ascii=False, separators=(",", ":")), now, now),
+            )
+            if cur.rowcount:
+                insert_event(conn, "strategy.assigned", {
+                    "strategy_id": int(strat["id"]), "key": strat["key"],
+                    "version": int(strat["version"]), "arm": arm,
+                    "task_class": strat["task_class"], "signals": signals,
+                }, session_id=session_id, project_id=project_id, ts=now)
+        if arm is None:
+            continue
+        hint_ok = arm == "candidate" if is_exp else arm != "control"
+        hint_line = _strategy_hint_line(strat, is_exp) if hint_ok else None
+        assignment = {
+            "strategy_id": int(strat["id"]), "key": strat["key"], "version": int(strat["version"]),
+            "arm": arm, "task_class": strat["task_class"], "experiment": is_exp,
+            "hint": hint_line,
+        }
+        result["assignments"].append(assignment)
+        if hint_line:
+            result["hints"].append(hint_line)
+    return result
+
+
+def _aggregate_evaluation_rows(rows: list[sqlite3.Row]) -> dict[str, Any]:
+    metric_keys = ("user_corrections", "rewind_undo_count", "tool_errors", "files_changed",
+                   "checkpoints", "duration_seconds", "context_chars", "friction_score")
+    out: dict[str, Any] = {
+        "n": len(rows),
+        "outcomes": {"success": 0, "failure": 0, "unknown": 0},
+        "success_rate": None,
+        "metrics": {},
+    }
+    sums: dict[str, list[float]] = {k: [] for k in metric_keys}
+    for r in rows:
+        oc = r["outcome"]
+        if oc in ("success", "failure"):
+            out["outcomes"][oc] += 1
+        else:
+            out["outcomes"]["unknown"] += 1
+        m = _loads_json(r["metrics_json"], {})
+        if isinstance(m, dict):
+            for k in metric_keys:
+                v = m.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    sums[k].append(float(v))
+    decided = out["outcomes"]["success"] + out["outcomes"]["failure"]
+    out["success_rate"] = round(out["outcomes"]["success"] / decided, 3) if decided else None
+    for k, vals in sums.items():
+        out["metrics"][k] = {
+            "n": len(vals),
+            "avg": round(sum(vals) / len(vals), 3) if vals else None,
+        }
+    return out
+
+
+def build_strategy_report_payload(conn: sqlite3.Connection, key: str | None = None,
+                                  min_sample: int | None = None) -> dict[str, Any]:
+    if min_sample is None:
+        try:
+            min_sample = int(get_setting(conn, "strategies.min_sample", default=DEFAULT_STRATEGY_MIN_SAMPLE))
+        except Exception:
+            min_sample = DEFAULT_STRATEGY_MIN_SAMPLE
+    min_sample = max(1, int(min_sample))
+    where = ""
+    params: list[Any] = []
+    if key:
+        where = " WHERE key=?"
+        params.append(str(key).strip().lower())
+    srows = conn.execute(
+        "SELECT * FROM strategies" + where + " ORDER BY key, version DESC", params
+    ).fetchall()
+    out_strategies: list[dict[str, Any]] = []
+    for s in srows:
+        evals = conn.execute(
+            "SELECT * FROM evaluations WHERE strategy_id=? ORDER BY created_ts, id", (int(s["id"]),)
+        ).fetchall()
+        if not evals and s["status"] not in ("experiment", "active"):
+            continue
+        sd = strategy_dict(s)
+        by_arm: dict[str, list[sqlite3.Row]] = {}
+        for e in evals:
+            by_arm.setdefault(e["arm"], []).append(e)
+        arms = {arm: _aggregate_evaluation_rows(rows) for arm, rows in sorted(by_arm.items())}
+        context_groups: dict[tuple[str, str], dict[str, list[sqlite3.Row]]] = {}
+        for e in evals:
+            sig = _loads_json(e["signals_json"], {})
+            sig_key = json.dumps(sig if isinstance(sig, dict) else {}, sort_keys=True, ensure_ascii=False)
+            tk = str(e["task_class"] or "")
+            context_groups.setdefault((tk, sig_key), {}).setdefault(e["arm"], []).append(e)
+        by_context: list[dict[str, Any]] = []
+        for (tk, sig_key), arm_rows in sorted(context_groups.items()):
+            arm_aggs = {arm: _aggregate_evaluation_rows(rows) for arm, rows in sorted(arm_rows.items())}
+            small = any(a["n"] < min_sample for a in arm_aggs.values())
+            by_context.append({
+                "task_class": tk,
+                "signals": _loads_json(sig_key, {}),
+                "arms": arm_aggs,
+                "small_sample": small,
+            })
+        arms_small = any(a["n"] < min_sample for a in arms.values()) if arms else True
+        out_strategies.append({
+            **sd,
+            "arms": arms,
+            "by_context": by_context,
+            "small_sample": arms_small,
+        })
+    return {
+        "key": key,
+        "min_sample": min_sample,
+        "generated_ts": now_ts(),
+        "strategies": out_strategies,
+        "summary": {
+            "strategies": len(out_strategies),
+            "evaluations": int(sum(
+                sum(a["n"] for a in s["arms"].values()) for s in out_strategies
+            )),
+        },
+    }
+
+
 def _context_lessons(conn: sqlite3.Connection, project_id: int) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int]:
     confirmed = conn.execute(
         "SELECT id, key, scope, project_id, statement, status FROM lessons"
@@ -3311,6 +3739,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         "decisions": int(conn.execute("SELECT COUNT(*) AS n FROM decisions").fetchone()["n"]),
         "feedback": int(conn.execute("SELECT COUNT(*) AS n FROM feedback").fetchone()["n"]),
         "lessons": int(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"]),
+        "strategies": int(conn.execute("SELECT COUNT(*) AS n FROM strategies").fetchone()["n"]),
+        "evaluations": int(conn.execute("SELECT COUNT(*) AS n FROM evaluations").fetchone()["n"]),
         "events": int(conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]),
         "telemetry": int(conn.execute("SELECT COUNT(*) AS n FROM telemetry").fetchone()["n"]),
     }
@@ -3339,8 +3769,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Identity: {ident['name']} v{ident['version']} ({ident['identity_id']})")
     print(f"Store: {store_dir()} ({db_bytes} bytes, sessions={counts['sessions']}, "
           f"snapshots={counts['snapshots']}, decisions={counts['decisions']}, "
-          f"feedback={counts['feedback']}, lessons={counts['lessons']}, events={counts['events']}, "
-          f"telemetry={counts['telemetry']})")
+          f"feedback={counts['feedback']}, lessons={counts['lessons']}, "
+          f"strategies={counts['strategies']}, evaluations={counts['evaluations']}, "
+          f"events={counts['events']}, telemetry={counts['telemetry']})")
     print(f"Project: {payload['project']['name']} ({payload['project']['root']})")
     if project_disabled:
         print("Project tracking: disabled (run 'evolve enable --project')")
@@ -4157,6 +4588,487 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tag_task(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    now = now_ts()
+    task_class = _normalize_task_class(args.task_class)
+    provided: dict[str, Any] = {}
+    if args.signals_json:
+        try:
+            parsed = json.loads(args.signals_json)
+        except Exception as exc:
+            raise EvolveError(f"invalid --signals-json: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise EvolveError("--signals-json must be a JSON object")
+        for k, v in parsed.items():
+            key = _normalize_signal_name(k)
+            if isinstance(v, str):
+                provided[key] = sanitize_text(v, 200, collapse=True)
+            elif isinstance(v, (bool, int, float)) or v is None:
+                provided[key] = v
+            else:
+                provided[key] = _clean_payload_value(v)
+    provided.update(_parse_signal_args(getattr(args, "signal", None)))
+    with write_txn(conn):
+        project = ensure_project(conn, cwd, now)
+        project_id = int(project["id"])
+        sess = get_session(conn, args.session)
+        if sess is None:
+            sess = ensure_session(conn, args.session, project_id, now)
+        elif int(sess["project_id"]) != project_id:
+            raise EvolveError("session belongs to a different project")
+        existing = _loads_json(sess["task_signals_json"], {})
+        signals: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+        signals.update(provided)
+        auto = _derive_auto_task_signals(conn, sess, now)
+        for k, v in auto.items():
+            if v is True:
+                signals[k] = True
+            elif k not in signals:
+                signals[k] = v
+        conn.execute(
+            "UPDATE sessions SET task_class=?, task_signals_json=?, updated_ts=? WHERE id=?",
+            (task_class, json.dumps(signals, ensure_ascii=False, separators=(",", ":")), now, args.session),
+        )
+        row = get_session(conn, args.session)
+        payload = session_dict(row)
+        payload["auto_signals"] = auto
+    if args.json:
+        json_dump(payload)
+    else:
+        sigs = ", ".join(f"{k}={v}" for k, v in (payload.get("signals") or {}).items())
+        print(f"tagged session {args.session}: task_class={task_class}" + (f" signals=[{sigs}]" if sigs else ""))
+    return 0
+
+
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    now = now_ts()
+    outcome = "success" if args.success else "failure"
+    note = sanitize_text(args.note, 400, collapse=True) if args.note else None
+    if note == "":
+        note = None
+    sess = get_session(conn, args.session)
+    if sess is None:
+        raise EvolveError(f"session {args.session!r} does not exist")
+    project_row = conn.execute("SELECT root FROM projects WHERE id=?", (int(sess["project_id"]),)).fetchone()
+    root = project_row["root"] if project_row is not None else cwd
+    rw = rewind_session_info(args.session, root)
+    with write_txn(conn):
+        sess = get_session(conn, args.session)
+        if sess is None:
+            raise EvolveError(f"session {args.session!r} does not exist")
+        project_id = int(sess["project_id"])
+        metrics = _evaluation_metrics(conn, args.session, project_id, now, rw=rw)
+        metrics["explicit_outcome"] = outcome
+        metrics_json = json.dumps(metrics, ensure_ascii=False, separators=(",", ":"))
+        rows = conn.execute("SELECT * FROM evaluations WHERE session_id=?", (args.session,)).fetchall()
+        strategy_ids: set[int] = set()
+        if rows:
+            for r in rows:
+                conn.execute(
+                    "UPDATE evaluations SET outcome=?, note=?, metrics_json=?, updated_ts=? WHERE id=?",
+                    (outcome, note, metrics_json, now, int(r["id"])),
+                )
+                if r["strategy_id"] is not None:
+                    strategy_ids.add(int(r["strategy_id"]))
+            updated = len(rows)
+        else:
+            signals, _auto = _effective_task_signals(conn, sess, now)
+            conn.execute(
+                "INSERT INTO evaluations(session_id,project_id,workstream_id,strategy_id,arm,task_class,"
+                "signals_json,metrics_json,outcome,note,created_ts,updated_ts)"
+                " VALUES(?,?,?,NULL,'none',?,?,?,?,?,?,?)",
+                (args.session, project_id, sess["workstream_id"], sess["task_class"],
+                 json.dumps(signals, ensure_ascii=False, separators=(",", ":")),
+                 metrics_json, outcome, note, now, now),
+            )
+            updated = 1
+        for sid in strategy_ids:
+            success_n = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM evaluations WHERE strategy_id=? AND outcome='success'", (sid,)
+            ).fetchone()["n"])
+            conn.execute("UPDATE strategies SET verified_outcomes=?, updated_ts=? WHERE id=?",
+                         (success_n, now, sid))
+        evals = conn.execute("SELECT * FROM evaluations WHERE session_id=? ORDER BY id", (args.session,)).fetchall()
+        payload = {
+            "session_id": args.session, "outcome": outcome, "note": note,
+            "updated": updated, "evaluations": [evaluation_dict(r) for r in evals],
+        }
+    if args.json:
+        json_dump(payload)
+    else:
+        print(f"evaluated session {args.session}: {outcome} (updated {updated} evaluation row(s))")
+    return 0
+
+
+def _strategy_key(raw: Any) -> str:
+    k = str(raw or "").strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9-]{0,47}$", k):
+        raise EvolveError(f"invalid strategy key {raw!r}: use 1-48 chars [a-z0-9-]")
+    return k
+
+
+def _signal_list(values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for v in values or []:
+        n = _normalize_signal_name(v)
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def cmd_strategies(args: argparse.Namespace) -> int:
+    conn = connect()
+    sub = args.strategies_cmd
+    now = now_ts()
+
+    if sub == "add":
+        key = _strategy_key(args.key)
+        task_class = _normalize_task_class(args.task_class)
+        hint = sanitize_text(args.hint, 600, collapse=True)
+        if not hint:
+            raise EvolveError("--hint must not be empty")
+        when = _signal_list(args.when)
+        avoid = _signal_list(args.avoid)
+        with write_txn(conn):
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM strategies WHERE key=?", (key,)
+            ).fetchone()
+            version = int(row["v"]) + 1
+            conn.execute(
+                "INSERT INTO strategies(key,version,task_class,hint_text,applicable_when_json,"
+                "avoid_when_json,status,verified_outcomes,config_json,created_ts,updated_ts)"
+                " VALUES(?,?,?,?,?,?,'candidate',0,'{}',?,?)",
+                (key, version, task_class, hint,
+                 json.dumps(when, ensure_ascii=False), json.dumps(avoid, ensure_ascii=False), now, now),
+            )
+            out = strategy_dict(conn.execute(
+                "SELECT * FROM strategies WHERE key=? AND version=?", (key, version)
+            ).fetchone())
+        if args.json:
+            json_dump(out)
+        else:
+            print(f"added strategy {key} v{version} [{out['status']}] task_class={task_class} "
+                  f"when={when or '—'} avoid={avoid or '—'}")
+        return 0
+
+    if sub == "list":
+        where: list[str] = []
+        params: list[Any] = []
+        if getattr(args, "key", None):
+            where.append("key=?")
+            params.append(str(args.key).strip().lower())
+        if getattr(args, "status", None):
+            where.append("status=?")
+            params.append(args.status)
+        sql = "SELECT * FROM strategies"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY key, version DESC"
+        out = [strategy_dict(r) for r in conn.execute(sql, params).fetchall()]
+        if args.json:
+            json_dump(out)
+        elif not out:
+            print("no strategies")
+        else:
+            for s in out:
+                print(f"{s['key']} v{s['version']} [{s['status']}] task_class={s['task_class']} "
+                      f"verified={s['verified_outcomes']}: {s['hint_text']}")
+        return 0
+
+    if sub == "show":
+        key = str(args.key).strip().lower()
+        if getattr(args, "version", None) is not None:
+            rows = conn.execute("SELECT * FROM strategies WHERE key=? AND version=?",
+                                (key, args.version)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM strategies WHERE key=? ORDER BY version DESC", (key,)).fetchall()
+        if not rows:
+            raise EvolveError(f"strategy {key!r} not found")
+        versions = [strategy_dict(r) for r in rows]
+        payload = {"key": key, "versions": versions, "latest": versions[0], "active": next(
+            (v for v in versions if v["status"] == "active"), None
+        ), "experiment": next((v for v in versions if v["status"] == "experiment"), None)}
+        if args.json:
+            json_dump(payload)
+        else:
+            for s in versions:
+                print(f"{s['key']} v{s['version']} [{s['status']}] task_class={s['task_class']} "
+                      f"verified={s['verified_outcomes']}")
+                print(f"  hint: {s['hint_text']}")
+                print(f"  applies when: {', '.join(s['applicable_when']) or '—'}; "
+                      f"avoid: {', '.join(s['avoid_when']) or '—'}")
+                if s.get("config"):
+                    print(f"  config: {json.dumps(s['config'], ensure_ascii=False)}")
+        return 0
+
+    if sub == "experiment":
+        esub = getattr(args, "experiment_cmd", None)
+        key = str(args.key).strip().lower()
+        if esub == "start":
+            try:
+                ratio = float(args.ratio)
+            except Exception as exc:
+                raise EvolveError("--ratio must be a number between 0 and 1") from exc
+            if not 0.0 <= ratio <= 1.0:
+                raise EvolveError("--ratio must be between 0 and 1")
+            with write_txn(conn):
+                if getattr(args, "version", None) is not None:
+                    target = conn.execute("SELECT * FROM strategies WHERE key=? AND version=?",
+                                          (key, args.version)).fetchone()
+                else:
+                    target = conn.execute(
+                        "SELECT * FROM strategies WHERE key=? AND status='candidate'"
+                        " ORDER BY version DESC LIMIT 1", (key,)
+                    ).fetchone()
+                if target is None:
+                    raise EvolveError(f"no candidate strategy version for {key!r}")
+                if target["status"] not in ("candidate",):
+                    raise EvolveError(f"strategy {key} v{target['version']} is not a candidate "
+                                      f"(status={target['status']})")
+                salt = sanitize_text(args.salt, 200, collapse=True) if getattr(args, "salt", None) else ""
+                if not salt:
+                    salt = hashlib.sha256(f"{key}:{target['version']}:{now}".encode()).hexdigest()[:12]
+                for other in conn.execute(
+                    "SELECT * FROM strategies WHERE key=? AND status='experiment' AND id!=?",
+                    (key, int(target["id"])),
+                ).fetchall():
+                    cfg = _loads_json(other["config_json"], {})
+                    if isinstance(cfg, dict):
+                        cfg.pop("experiment", None)
+                    conn.execute(
+                        "UPDATE strategies SET status='candidate', config_json=?, updated_ts=? WHERE id=?",
+                        (json.dumps(cfg, ensure_ascii=False, separators=(",", ":")), now, int(other["id"])),
+                    )
+                cfg = _loads_json(target["config_json"], {})
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                cfg["experiment"] = {"ratio": ratio, "salt": salt, "started_ts": now}
+                conn.execute(
+                    "UPDATE strategies SET status='experiment', config_json=?, updated_ts=? WHERE id=?",
+                    (json.dumps(cfg, ensure_ascii=False, separators=(",", ":")), now, int(target["id"])),
+                )
+                out = strategy_dict(conn.execute(
+                    "SELECT * FROM strategies WHERE id=?", (int(target["id"]),)
+                ).fetchone())
+            if args.json:
+                json_dump(out)
+            else:
+                print(f"strategy experiment started: {key} v{out['version']} ratio={ratio} salt={salt}")
+            return 0
+        if esub == "stop":
+            with write_txn(conn):
+                exp = conn.execute(
+                    "SELECT * FROM strategies WHERE key=? AND status='experiment'"
+                    " ORDER BY version DESC LIMIT 1", (key,)
+                ).fetchone()
+                if exp is None:
+                    raise EvolveError(f"no active experiment for strategy {key!r}")
+                cfg = _loads_json(exp["config_json"], {})
+                if isinstance(cfg, dict):
+                    cfg.pop("experiment", None)
+                conn.execute(
+                    "UPDATE strategies SET status='candidate', config_json=?, updated_ts=? WHERE id=?",
+                    (json.dumps(cfg, ensure_ascii=False, separators=(",", ":")), now, int(exp["id"])),
+                )
+                active = conn.execute(
+                    "SELECT * FROM strategies WHERE key=? AND status='active'"
+                    " ORDER BY version DESC LIMIT 1", (key,)
+                ).fetchone()
+                insert_event(conn, "strategy.rolled_back", {
+                    "key": key, "version": int(exp["version"]), "action": "experiment_stopped",
+                    "active_version": int(active["version"]) if active is not None else None,
+                }, ts=now)
+                out = strategy_dict(conn.execute(
+                    "SELECT * FROM strategies WHERE id=?", (int(exp["id"]),)
+                ).fetchone())
+            if args.json:
+                json_dump(out)
+            else:
+                print(f"strategy experiment stopped: {key} v{out['version']} -> candidate")
+            return 0
+        raise EvolveError(f"unknown experiment subcommand {esub!r}")
+
+    if sub == "promote":
+        key = str(args.key).strip().lower()
+        with write_txn(conn):
+            if getattr(args, "version", None) is not None:
+                target = conn.execute("SELECT * FROM strategies WHERE key=? AND version=?",
+                                      (key, args.version)).fetchone()
+            else:
+                target = conn.execute(
+                    "SELECT * FROM strategies WHERE key=? AND status IN ('experiment','candidate')"
+                    " ORDER BY CASE WHEN status='experiment' THEN 0 ELSE 1 END, version DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+            if target is None:
+                raise EvolveError(f"no promotable strategy version for {key!r}")
+            if target["status"] not in ("experiment", "candidate"):
+                raise EvolveError(f"strategy {key} v{target['version']} cannot be promoted "
+                                  f"(status={target['status']})")
+            prev = conn.execute(
+                "SELECT * FROM strategies WHERE key=? AND status='active' AND id!=?"
+                " ORDER BY version DESC LIMIT 1",
+                (key, int(target["id"])),
+            ).fetchone()
+            prev_version = int(prev["version"]) if prev is not None else None
+            cfg = _loads_json(target["config_json"], {})
+            if not isinstance(cfg, dict):
+                cfg = {}
+            cfg.pop("experiment", None)
+            if prev_version is not None:
+                cfg["previous_active_version"] = prev_version
+            for other in conn.execute(
+                "SELECT * FROM strategies WHERE key=? AND id!=? AND status IN ('active','experiment')",
+                (key, int(target["id"])),
+            ).fetchall():
+                ocfg = _loads_json(other["config_json"], {})
+                if isinstance(ocfg, dict):
+                    ocfg.pop("experiment", None)
+                new_status = "retired" if other["status"] == "active" else "candidate"
+                conn.execute(
+                    "UPDATE strategies SET status=?, config_json=?, updated_ts=? WHERE id=?",
+                    (new_status, json.dumps(ocfg, ensure_ascii=False, separators=(",", ":")),
+                     now, int(other["id"])),
+                )
+            success_n = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM evaluations WHERE strategy_id=? AND outcome='success'",
+                (int(target["id"]),),
+            ).fetchone()["n"])
+            conn.execute(
+                "UPDATE strategies SET status='active', config_json=?, verified_outcomes=?, updated_ts=?"
+                " WHERE id=?",
+                (json.dumps(cfg, ensure_ascii=False, separators=(",", ":")), success_n, now,
+                 int(target["id"])),
+            )
+            insert_event(conn, "strategy.promoted", {
+                "strategy_id": int(target["id"]), "key": key, "version": int(target["version"]),
+                "previous_active_version": prev_version,
+            }, ts=now)
+            out = strategy_dict(conn.execute(
+                "SELECT * FROM strategies WHERE id=?", (int(target["id"]),)
+            ).fetchone())
+        payload = {"strategy": out, "previous_active_version": prev_version}
+        if args.json:
+            json_dump(payload)
+        else:
+            print(f"promoted strategy {key} v{out['version']} -> active"
+                  + (f" (previous active v{prev_version})" if prev_version is not None else ""))
+        return 0
+
+    if sub == "rollback":
+        key = str(args.key).strip().lower()
+        with write_txn(conn):
+            exp = conn.execute(
+                "SELECT * FROM strategies WHERE key=? AND status='experiment'"
+                " ORDER BY version DESC LIMIT 1", (key,)
+            ).fetchone()
+            if exp is not None:
+                cfg = _loads_json(exp["config_json"], {})
+                if isinstance(cfg, dict):
+                    cfg.pop("experiment", None)
+                conn.execute(
+                    "UPDATE strategies SET status='candidate', config_json=?, updated_ts=? WHERE id=?",
+                    (json.dumps(cfg, ensure_ascii=False, separators=(",", ":")), now, int(exp["id"])),
+                )
+                active = conn.execute(
+                    "SELECT * FROM strategies WHERE key=? AND status='active'"
+                    " ORDER BY version DESC LIMIT 1", (key,)
+                ).fetchone()
+                insert_event(conn, "strategy.rolled_back", {
+                    "key": key, "version": int(exp["version"]), "action": "experiment_stopped",
+                    "active_version": int(active["version"]) if active is not None else None,
+                }, ts=now)
+                payload = {
+                    "key": key, "action": "experiment_stopped",
+                    "stopped_version": int(exp["version"]),
+                    "active": strategy_dict(active) if active is not None else None,
+                }
+            else:
+                active = conn.execute(
+                    "SELECT * FROM strategies WHERE key=? AND status='active'"
+                    " ORDER BY version DESC LIMIT 1", (key,)
+                ).fetchone()
+                if active is None:
+                    raise EvolveError(f"no active strategy or experiment to roll back for {key!r}")
+                cfg = _loads_json(active["config_json"], {})
+                prev_version = cfg.get("previous_active_version") if isinstance(cfg, dict) else None
+                new_cfg = dict(cfg) if isinstance(cfg, dict) else {}
+                new_cfg.pop("previous_active_version", None)
+                conn.execute(
+                    "UPDATE strategies SET status='retired', config_json=?, updated_ts=? WHERE id=?",
+                    (json.dumps(new_cfg, ensure_ascii=False, separators=(",", ":")), now,
+                     int(active["id"])),
+                )
+                restored = None
+                if isinstance(prev_version, int) or (isinstance(prev_version, str) and prev_version.isdigit()):
+                    cand = conn.execute("SELECT * FROM strategies WHERE key=? AND version=?",
+                                        (key, int(prev_version))).fetchone()
+                    if cand is not None:
+                        ccfg = _loads_json(cand["config_json"], {})
+                        if isinstance(ccfg, dict):
+                            ccfg.pop("experiment", None)
+                        conn.execute(
+                            "UPDATE strategies SET status='active', config_json=?, updated_ts=? WHERE id=?",
+                            (json.dumps(ccfg, ensure_ascii=False, separators=(",", ":")), now,
+                             int(cand["id"])),
+                        )
+                        restored = conn.execute("SELECT * FROM strategies WHERE id=?",
+                                                (int(cand["id"]),)).fetchone()
+                insert_event(conn, "strategy.rolled_back", {
+                    "key": key, "from_version": int(active["version"]),
+                    "to_version": int(restored["version"]) if restored is not None else None,
+                    "action": "promote_rolled_back",
+                }, ts=now)
+                payload = {
+                    "key": key, "action": "promote_rolled_back",
+                    "from_version": int(active["version"]),
+                    "to_version": int(restored["version"]) if restored is not None else None,
+                    "active": strategy_dict(restored) if restored is not None else None,
+                }
+        if args.json:
+            json_dump(payload)
+        else:
+            if payload["action"] == "experiment_stopped":
+                print(f"rolled back experiment for {key} (stopped v{payload['stopped_version']})")
+            else:
+                print(f"rolled back strategy {key}: v{payload['from_version']} -> "
+                      + (f"v{payload['to_version']}" if payload["to_version"] is not None else "no active hint"))
+        return 0
+
+    if sub == "report":
+        key = getattr(args, "key", None)
+        payload = build_strategy_report_payload(conn, key=key, min_sample=getattr(args, "min_sample", None))
+        if args.json:
+            json_dump(payload)
+        elif not payload["strategies"]:
+            print("no strategy evaluations")
+        else:
+            print(f"Strategy report (min_sample={payload['min_sample']})")
+            for s in payload["strategies"]:
+                print(f"{s['key']} v{s['version']} [{s['status']}] task_class={s['task_class']} "
+                      f"verified={s['verified_outcomes']}"
+                      + (" (small sample)" if s["small_sample"] else ""))
+                for arm, agg in s["arms"].items():
+                    m = agg["metrics"]
+                    fs = m.get("friction_score", {}).get("avg")
+                    print(f"  {arm}: n={agg['n']} outcomes={agg['outcomes']} "
+                          f"success_rate={agg['success_rate']} friction_avg={fs}")
+                for ctx in s["by_context"]:
+                    arms_txt = ", ".join(f"{a}=n{a_agg['n']}" for a, a_agg in ctx["arms"].items())
+                    print(f"  context task_class={ctx['task_class']} signals="
+                          f"{json.dumps(ctx['signals'], ensure_ascii=False, sort_keys=True)} "
+                          f"[{arms_txt}]" + (" small sample" if ctx["small_sample"] else ""))
+        return 0
+
+    raise EvolveError(f"unknown strategies subcommand {sub!r}")
+
+
 def _identity_version_rows(conn: sqlite3.Connection, include_profile: bool = False) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT version, ts, reason, profile_json FROM identity_versions WHERE identity_id=?"
@@ -4947,15 +5859,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
 EXPORT_TABLES = (
     "identities", "identity_versions", "projects", "workstreams", "sessions",
     "session_snapshots", "decisions", "feedback", "lessons", "lesson_evidence",
-    "events", "telemetry", "sync_operations",
+    "strategies", "evaluations", "events", "telemetry", "sync_operations",
     "project_understanding", "project_understanding_versions", "settings",
 )
 
 _DELETE_ALL_ORDER = (
-    "lesson_evidence", "feedback", "lessons", "session_snapshots", "sessions",
-    "decisions", "workstreams", "events", "telemetry", "sync_operations",
-    "project_understanding_versions", "project_understanding", "identity_versions",
-    "projects", "settings", "identities",
+    "lesson_evidence", "evaluations", "strategies", "feedback", "lessons",
+    "session_snapshots", "sessions", "decisions", "workstreams", "events",
+    "telemetry", "sync_operations", "project_understanding_versions",
+    "project_understanding", "identity_versions", "projects", "settings",
+    "identities",
 )
 
 
@@ -5065,11 +5978,25 @@ def cmd_forget(args: argparse.Namespace) -> int:
                 )
                 cur = conn.execute(f"DELETE FROM lesson_evidence WHERE event_id IN ({marks})", event_ids)
                 bump("lesson_evidence", cur.rowcount)
-            for table in ("feedback", "lesson_evidence", "telemetry", "events", "session_snapshots"):
+            affected_eval_strategies = {
+                int(r["strategy_id"]) for r in conn.execute(
+                    "SELECT DISTINCT strategy_id FROM evaluations WHERE session_id=? AND strategy_id IS NOT NULL",
+                    (sid,),
+                ).fetchall()
+            }
+            for table in ("feedback", "lesson_evidence", "evaluations", "telemetry", "events",
+                          "session_snapshots"):
                 cur = conn.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
                 bump(table, cur.rowcount)
             for lesson_id in affected_lessons:
                 _recount_lesson(conn, lesson_id, now)
+            for strat_id in affected_eval_strategies:
+                sn = int(conn.execute(
+                    "SELECT COUNT(*) AS n FROM evaluations WHERE strategy_id=? AND outcome='success'",
+                    (strat_id,),
+                ).fetchone()["n"])
+                conn.execute("UPDATE strategies SET verified_outcomes=?, updated_ts=? WHERE id=?",
+                             (sn, now, strat_id))
             cur = conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
             bump("sessions", cur.rowcount)
             for ws in conn.execute("SELECT id FROM workstreams").fetchall():
@@ -5145,7 +6072,8 @@ def cmd_forget(args: argparse.Namespace) -> int:
             for lesson_id in affected_global:
                 _recount_lesson(conn, lesson_id, now)
             for table in ("telemetry", "events", "session_snapshots", "decisions", "sessions",
-                          "project_understanding_versions", "project_understanding", "workstreams"):
+                          "evaluations", "project_understanding_versions", "project_understanding",
+                          "workstreams"):
                 if table == "project_understanding_versions":
                     cur = conn.execute("DELETE FROM project_understanding_versions WHERE project_id=?", (pid,))
                 else:
@@ -5458,6 +6386,54 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("report", help="collaboration report with Collaboration Friction Score components")
     sp.add_argument("--since", default="7d")
     add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_report)
+
+    sp = sub.add_parser("tag_task", help="tag a session's task class and signals (opt-in strategy selection)")
+    sp.add_argument("--session", required=True)
+    sp.add_argument("--task-class", required=True)
+    sp.add_argument("--signals-json")
+    sp.add_argument("--signal", action="append", default=None, metavar="NAME[=BOOL]")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_tag_task)
+
+    sp = sub.add_parser("evaluate", help="record a session's explicit success/failure outcome")
+    sp.add_argument("session", metavar="ID")
+    grp = sp.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--success", action="store_true")
+    grp.add_argument("--failure", action="store_true")
+    sp.add_argument("--note")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_evaluate)
+
+    stp = sub.add_parser("strategies", help="manage conditional strategies and opt-in A/B experiments (CLI-only)")
+    stsub = stp.add_subparsers(dest="strategies_cmd", required=True)
+    p = stsub.add_parser("list", help="list strategy versions")
+    p.add_argument("--key"); p.add_argument("--status", choices=STRATEGY_STATUSES)
+    add_json(p); p.set_defaults(func=cmd_strategies)
+    p = stsub.add_parser("show", help="show a strategy key's versions")
+    p.add_argument("key", metavar="KEY"); p.add_argument("--version", type=int)
+    add_json(p); p.set_defaults(func=cmd_strategies)
+    p = stsub.add_parser("add", help="create a new candidate version of a conditional strategy")
+    p.add_argument("key", metavar="KEY"); p.add_argument("--task-class", required=True)
+    p.add_argument("--hint", required=True)
+    p.add_argument("--when", action="append", default=None, metavar="SIGNAL")
+    p.add_argument("--avoid", action="append", default=None, metavar="SIGNAL")
+    add_json(p); p.set_defaults(func=cmd_strategies)
+    expp = stsub.add_parser("experiment", help="start or stop an opt-in A/B experiment")
+    expsub = expp.add_subparsers(dest="experiment_cmd", required=True)
+    p = expsub.add_parser("start", help="start an experiment on a candidate version")
+    p.add_argument("key", metavar="KEY"); p.add_argument("--ratio", type=float, required=True)
+    p.add_argument("--version", type=int); p.add_argument("--salt")
+    add_json(p); p.set_defaults(func=cmd_strategies)
+    p = expsub.add_parser("stop", help="stop the current experiment for a strategy key")
+    p.add_argument("key", metavar="KEY")
+    add_json(p); p.set_defaults(func=cmd_strategies)
+    p = stsub.add_parser("promote", help="promote a candidate/experiment version to active")
+    p.add_argument("key", metavar="KEY"); p.add_argument("--version", type=int)
+    add_json(p); p.set_defaults(func=cmd_strategies)
+    p = stsub.add_parser("rollback", help="stop experiment / roll back active promotion")
+    p.add_argument("key", metavar="KEY")
+    add_json(p); p.set_defaults(func=cmd_strategies)
+    p = stsub.add_parser("report", help="contextual A/B strategy report with sample sizes")
+    p.add_argument("--key"); p.add_argument("--min-sample", type=int)
+    add_json(p); p.set_defaults(func=cmd_strategies)
 
     sp = sub.add_parser("events", help="list long-lived collaboration evidence")
     sp.add_argument("--session"); sp.add_argument("--type"); sp.add_argument("--limit", type=int, default=50)
