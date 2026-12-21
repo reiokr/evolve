@@ -204,6 +204,14 @@ class WebTests(EvolveTestBase):
         self.assertIsInstance(op["desired_state"], dict)
         self.assertEqual(op["desired_state"]["key"], "evolve-web-test")
 
+        report = self._get_json(host, port, "/api/report?since=7d")
+        self.assertEqual(report["since"], "7d")
+        self.assertEqual(report["counts"]["feedback"], 1)
+        self.assertEqual(report["counts"]["lessons_confirmed"], 1)
+        self.assertIn("corrections", report["friction"]["components"])
+        self.assertEqual(report["friction"]["components"]["corrections"]["weight"], 10)
+        self.assertEqual(report["sync"]["pending"], 1)
+
         live = self._get_json(host, port, "/api/live")
         self.assertEqual(live["status"], "ok")
         self.assertTrue(live["read_only"])

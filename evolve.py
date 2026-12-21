@@ -20,6 +20,7 @@ import os
 import re
 import sqlite3
 import stat
+import statistics
 import subprocess
 import sys
 import time
@@ -2031,6 +2032,7 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
             "project": {"id": None, "root": root, "name": os.path.basename(root) or root},
             "workstream": None, "attached": False, "auto_attached": False,
             "candidates": [], "snapshot": None, "trust": None, "decisions": [],
+            "lessons": {"confirmed": [], "disputed": [], "candidate_count": 0},
             "items": [], "disabled": True,
         }
 
@@ -2083,6 +2085,8 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
         " ORDER BY updated_ts DESC, id DESC LIMIT 5",
         (project_id,),
     ).fetchall()
+    lesson_confirmed, lesson_disputed, lesson_candidate_count = _context_lessons(conn, project_id)
+    learning_on = learning_enabled(conn)
     sync_counts = sync_summary(conn)
     pending_sync = int(sync_counts.get("pending", 0)) + int(sync_counts.get("failed", 0))
 
@@ -2161,6 +2165,21 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
         lines.append({"text": "Decisions: " + "; ".join(parts), "priority": 4,
                       "kind": "content", "item": "decisions", "truncatable": True})
 
+    if lesson_confirmed:
+        parts = [sanitize_text(r["statement"], 140, collapse=True) for r in lesson_confirmed]
+        parts = [p for p in parts if p]
+        if parts:
+            lines.append({"text": "Confirmed lessons: " + "; ".join(parts[:3]), "priority": 6,
+                          "kind": "content", "item": "lessons", "truncatable": True})
+    for d in lesson_disputed:
+        lines.append({"text": f"Disputed lesson #{int(d['id'])} — review (evolve learn show {int(d['id'])})",
+                      "priority": 5, "kind": "content", "item": "disputed", "truncatable": False})
+    if lesson_candidate_count > 0 and learning_on:
+        lines.append({"text": f"Pending lesson candidates: {lesson_candidate_count} "
+                              "(run: evolve learn candidates)",
+                      "priority": 8, "kind": "content", "item": "lesson_candidates",
+                      "truncatable": True})
+
     if pending_sync > 0:
         lines.append({"text": f"Sync pending: {pending_sync} memo operation(s) need 'evolve sync'.",
                       "priority": 5, "kind": "content", "item": "sync", "truncatable": True})
@@ -2180,6 +2199,13 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
         "snapshot": snap,
         "trust": trust,
         "decisions": [{"id": int(d["id"]), "decision": d["decision"]} for d in decisions],
+        "lessons": {
+            "confirmed": [{"id": int(r["id"]), "key": r["key"], "scope": r["scope"],
+                           "statement": r["statement"]} for r in lesson_confirmed],
+            "disputed": [{"id": int(r["id"]), "key": r["key"], "scope": r["scope"],
+                          "statement": r["statement"]} for r in lesson_disputed],
+            "candidate_count": lesson_candidate_count,
+        },
         "items": selected_items,
     }
 
@@ -2462,8 +2488,8 @@ def _recount_lesson(conn: sqlite3.Connection, lesson_id: int, ts: float | None =
         " FROM lesson_evidence WHERE lesson_id=?",
         (lesson_id,),
     ).fetchall()
-    support = [r for r in rows if r["effect"] == "supports"]
-    contra = [r for r in rows if r["effect"] == "contradicts"]
+    support = [r for r in rows if r["effect"] == "supports" and r["kind"] != "user_confirmation"]
+    contra = [r for r in rows if r["effect"] == "contradicts" and r["kind"] != "user_confirmation"]
     confirmations = [r for r in rows if r["kind"] == "user_confirmation"]
     tasks = {str(r["task_id"] or r["session_id"] or f"ev{r['id']}") for r in support}
     sessions = {r["session_id"] for r in support if r["session_id"]}
@@ -2651,6 +2677,598 @@ def _profile_payload(conn: sqlite3.Connection, cwd: str | None, now: float | Non
     }
 
 
+# --------------------------------------------------------------------------- phase 3 helpers
+
+
+FEEDBACK_CATEGORIES = (
+    "implementation_style", "scope_selection", "planning", "verification",
+    "communication", "tool_use", "workflow", "friction", "other", "unclassified",
+)
+FEEDBACK_SIGNALS = ("positive", "negative", "neutral")
+FEEDBACK_EFFECTS = ("supports", "contradicts")
+_LESSON_FRICTION_REASONS = {
+    "repeated-requirement": "repeated_requirements",
+    "repeated-requirements": "repeated_requirements",
+    "decision-reexplain": "decision_reexplains",
+    "decision-reexplains": "decision_reexplains",
+    "rejected-reproposal": "rejected_reproposals",
+    "rejected-reproposals": "rejected_reproposals",
+    "context-restore-request": "context_restore_requests",
+    "context-restore-requests": "context_restore_requests",
+    "clarification": "clarification_rounds",
+    "clarifications": "clarification_rounds",
+    "clarification-round": "clarification_rounds",
+    "clarification-rounds": "clarification_rounds",
+}
+_FRICTION_COMPONENT_WEIGHTS = {
+    "corrections": 10,
+    "repeated_requirements": 12,
+    "decision_reexplains": 10,
+    "rejected_reproposals": 15,
+    "context_restore_requests": 6,
+    "clarification_rounds": 5,
+}
+
+
+def _slug_lesson_reason(reason: Any) -> str:
+    norm = unicodedata.normalize("NFKD", str(reason or ""))
+    norm = "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+    norm = re.sub(r"[^a-z0-9]+", "-", norm).strip("-")
+    return norm[:64]
+
+
+def _feedback_lesson_key(category: str, reason: str) -> str:
+    cat = str(category or "").strip().lower()
+    return f"{cat}.{_slug_lesson_reason(reason) or 'general'}"
+
+
+def feedback_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return dict(row)
+
+
+def lesson_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "key": row["key"],
+        "scope": row["scope"],
+        "project_id": row["project_id"],
+        "statement": row["statement"],
+        "status": row["status"],
+        "supporting_evidence": int(row["supporting_evidence"]),
+        "contradicting_evidence": int(row["contradicting_evidence"]),
+        "distinct_tasks": int(row["distinct_tasks"]),
+        "distinct_sessions": int(row["distinct_sessions"]),
+        "distinct_projects": int(row["distinct_projects"]),
+        "user_confirmations": int(row["user_confirmations"]),
+        "first_seen_ts": row["first_seen_ts"],
+        "last_seen_ts": row["last_seen_ts"],
+        "last_validated_ts": row["last_validated_ts"],
+        "confirmed_ts": row["confirmed_ts"],
+        "rejected_ts": row["rejected_ts"],
+        "reject_reason": row["reject_reason"],
+        "memo_key": row["memo_key"],
+        "memo_id": row["memo_id"],
+        "memo_sync_state": row["memo_sync_state"],
+        "created_ts": row["created_ts"],
+        "updated_ts": row["updated_ts"],
+    }
+
+
+def _lesson_evidence_rows(conn: sqlite3.Connection, lesson_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT le.id, le.lesson_id, le.kind, le.feedback_id, le.event_id, le.effect,"
+        " le.task_id, le.session_id, le.project_id, le.note, le.added_ts,"
+        " f.category AS f_category, f.signal AS f_signal, f.reason AS f_reason,"
+        " f.summary AS f_summary, f.excerpt AS f_excerpt, f.source AS f_source, f.ts AS f_ts"
+        " FROM lesson_evidence le LEFT JOIN feedback f ON f.id=le.feedback_id"
+        " WHERE le.lesson_id=? ORDER BY le.added_ts, le.id",
+        (lesson_id,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = {
+            "id": int(r["id"]), "lesson_id": int(r["lesson_id"]), "kind": r["kind"],
+            "feedback_id": r["feedback_id"], "event_id": r["event_id"], "effect": r["effect"],
+            "task_id": r["task_id"], "session_id": r["session_id"], "project_id": r["project_id"],
+            "note": r["note"], "added_ts": r["added_ts"],
+        }
+        if r["feedback_id"] is not None:
+            d["feedback"] = {
+                "category": r["f_category"], "signal": r["f_signal"], "reason": r["f_reason"],
+                "summary": r["f_summary"], "excerpt": r["f_excerpt"],
+                "source": r["f_source"], "ts": r["f_ts"],
+            }
+        out.append(d)
+    return out
+
+
+def _mark_lesson_disputed(conn: sqlite3.Connection, lesson_id: int, cause: str, ts: float) -> bool:
+    row = conn.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if row is None or row["status"] not in ("candidate", "confirmed"):
+        return False
+    conn.execute("UPDATE lessons SET status='disputed', updated_ts=? WHERE id=?", (ts, lesson_id))
+    insert_event(conn, "lesson.disputed", {
+        "lesson_id": int(lesson_id), "key": row["key"], "previous_status": row["status"],
+        "cause": cause,
+    }, project_id=row["project_id"], ts=ts)
+    return True
+
+
+def _add_feedback_evidence(conn: sqlite3.Connection, lesson_id: int, feedback_id: int, effect: str,
+                           *, task_id: str | None, session_id: str | None,
+                           project_id: int | None, note: str | None, ts: float) -> tuple[bool, bool]:
+    """Insert lesson evidence for feedback and update counters/disputed state. Returns (inserted, disputed_now)."""
+    lesson = conn.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if lesson is None:
+        raise EvolveError(f"lesson #{lesson_id} does not exist")
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO lesson_evidence(lesson_id,kind,feedback_id,effect,task_id,session_id,"
+        "project_id,note,added_ts) VALUES(?, 'feedback', ?, ?, ?, ?, ?, ?, ?)",
+        (lesson_id, feedback_id, effect, task_id, session_id, project_id,
+         sanitize_text(note, 300, collapse=True) if note else None, ts),
+    )
+    inserted = bool(cur.rowcount)
+    disputed_now = False
+    if inserted and effect == "contradicts":
+        disputed_now = _mark_lesson_disputed(conn, lesson_id, "feedback", ts)
+    _recount_lesson(conn, lesson_id, ts)
+    return inserted, disputed_now
+
+
+def _lesson_op_version_tag(conn: sqlite3.Connection, lesson_id: int) -> int:
+    mx = 0
+    for r in conn.execute(
+        "SELECT op_key FROM sync_operations WHERE op_key LIKE ?", (f"lesson:{lesson_id}:%",)
+    ).fetchall():
+        m = re.search(r":v(\d+):", str(r["op_key"] or ""))
+        if m:
+            mx = max(mx, int(m.group(1)))
+    return mx + 1
+
+
+def _context_lessons(conn: sqlite3.Connection, project_id: int) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int]:
+    confirmed = conn.execute(
+        "SELECT id, key, scope, project_id, statement, status FROM lessons"
+        " WHERE (scope='global' OR (scope='project' AND project_id=?)) AND status='confirmed'"
+        " ORDER BY CASE WHEN scope='project' THEN 0 ELSE 1 END, updated_ts DESC, id DESC LIMIT 3",
+        (project_id,),
+    ).fetchall()
+    disputed = conn.execute(
+        "SELECT id, key, scope, project_id, statement, status FROM lessons"
+        " WHERE (scope='global' OR (scope='project' AND project_id=?)) AND status='disputed'"
+        " ORDER BY CASE WHEN scope='project' THEN 0 ELSE 1 END, updated_ts DESC, id DESC LIMIT 5",
+        (project_id,),
+    ).fetchall()
+    candidate_count = int(conn.execute(
+        "SELECT COUNT(*) AS n FROM lessons"
+        " WHERE (scope='global' OR (scope='project' AND project_id=?)) AND status='candidate'",
+        (project_id,),
+    ).fetchone()["n"])
+    return confirmed, disputed, candidate_count
+
+
+def reflect_feedback(conn: sqlite3.Connection, *, session_id: str | None = None,
+                     cwd: str | None = None, now: float | None = None) -> dict[str, Any]:
+    """Reflection Engine: turn categorized feedback patterns into lesson candidates / disputed evidence."""
+    now = now if now is not None else now_ts()
+    result: dict[str, Any] = {
+        "learning_enabled": learning_enabled(conn),
+        "skipped": None,
+        "processed": 0,
+        "created": [],
+        "updated": [],
+        "disputed": [],
+        "evidence_added": 0,
+        "skipped_rejected": 0,
+    }
+    if not result["learning_enabled"]:
+        result["skipped"] = "learning_disabled"
+        return result
+
+    project_id: int | None = None
+    if session_id:
+        srow = get_session(conn, session_id)
+        if srow is not None:
+            project_id = int(srow["project_id"])
+        elif cwd:
+            proj = find_project(conn, cwd)
+            project_id = int(proj["id"]) if proj is not None else None
+        if project_id is not None:
+            prow = conn.execute("SELECT root FROM projects WHERE id=?", (project_id,)).fetchone()
+            if prow is not None and project_tracking_disabled(conn, prow["root"]):
+                result["skipped"] = "project_disabled"
+                return result
+
+    disabled_projects: set[int] = set()
+    if not session_id or project_id is None:
+        for prow in conn.execute("SELECT id, root FROM projects").fetchall():
+            if project_tracking_disabled(conn, prow["root"]):
+                disabled_projects.add(int(prow["id"]))
+
+    try:
+        rec_tasks = int(get_setting(conn, "learning.recurrence_tasks", default=2))
+    except Exception:
+        rec_tasks = 2
+    try:
+        rec_sessions = int(get_setting(conn, "learning.recurrence_sessions", default=2))
+    except Exception:
+        rec_sessions = 2
+    rec_tasks = max(1, rec_tasks)
+    rec_sessions = max(1, rec_sessions)
+
+    if session_id and project_id is not None:
+        rows = conn.execute(
+            "SELECT * FROM feedback WHERE project_id=? AND source!='auto' AND category!='unclassified'"
+            " ORDER BY ts, id", (project_id,)
+        ).fetchall()
+    elif session_id:
+        rows = conn.execute(
+            "SELECT * FROM feedback WHERE session_id=? AND source!='auto' AND category!='unclassified'"
+            " ORDER BY ts, id", (session_id,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM feedback WHERE source!='auto' AND category!='unclassified' ORDER BY ts, id"
+        ).fetchall()
+    rows = [r for r in rows if r["project_id"] is None or int(r["project_id"]) not in disabled_projects]
+
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        key = _feedback_lesson_key(r["category"], r["reason"])
+        if not key.split(".", 1)[1]:
+            continue
+        grouped.setdefault(key, []).append(r)
+    result["processed"] = sum(len(v) for v in grouped.values())
+
+    created: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    disputed: list[int] = []
+    evidence_added = 0
+    skipped_rejected = 0
+
+    with write_txn(conn):
+        for key in sorted(grouped):
+            frows = grouped[key]
+            pids = {int(r["project_id"]) for r in frows if r["project_id"] is not None}
+            if session_id and project_id is not None:
+                scope, scope_pid = "project", int(project_id)
+            elif len(pids) >= 2:
+                scope, scope_pid = "global", None
+            elif len(pids) == 1:
+                scope, scope_pid = "project", next(iter(pids))
+            else:
+                scope, scope_pid = "global", None
+
+            if scope == "project":
+                existing = conn.execute(
+                    "SELECT * FROM lessons WHERE key=? AND scope='project' AND project_id=?"
+                    " AND status IN ('candidate','confirmed','disputed') ORDER BY id LIMIT 1",
+                    (key, scope_pid),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT * FROM lessons WHERE key=? AND scope='global'"
+                    " AND status IN ('candidate','confirmed','disputed') ORDER BY id LIMIT 1",
+                    (key,),
+                ).fetchone()
+
+            if existing is not None:
+                lid = int(existing["id"])
+                sig_rows = conn.execute(
+                    "SELECT f.signal FROM lesson_evidence le JOIN feedback f ON f.id=le.feedback_id"
+                    " WHERE le.lesson_id=? AND le.kind='feedback' AND le.effect='supports'", (lid,)
+                ).fetchall()
+                neg = sum(1 for r in sig_rows if r["signal"] == "negative")
+                pos = sum(1 for r in sig_rows if r["signal"] and r["signal"] != "negative")
+                polarity = "negative" if neg > pos else "positive"
+                changed = False
+                for f in frows:
+                    already = conn.execute(
+                        "SELECT 1 FROM lesson_evidence WHERE lesson_id=? AND feedback_id=? LIMIT 1",
+                        (lid, int(f["id"])),
+                    ).fetchone()
+                    if already is not None:
+                        continue
+                    if f["signal"] == "negative":
+                        effect = "contradicts" if polarity != "negative" else "supports"
+                    elif f["signal"] == "positive":
+                        effect = "contradicts" if polarity == "negative" else "supports"
+                    else:
+                        effect = "supports"
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO lesson_evidence(lesson_id,kind,feedback_id,effect,task_id,"
+                        "session_id,project_id,added_ts) VALUES(?, 'feedback', ?, ?, ?, ?, ?, ?)",
+                        (lid, int(f["id"]), effect, f["task_id"], f["session_id"], f["project_id"], now),
+                    )
+                    if cur.rowcount:
+                        changed = True
+                        evidence_added += 1
+                        if effect == "contradicts":
+                            if _mark_lesson_disputed(conn, lid, "reflection", now):
+                                disputed.append(lid)
+                if changed:
+                    _recount_lesson(conn, lid, now)
+                    conn.execute("UPDATE lessons SET last_seen_ts=?, updated_ts=? WHERE id=?",
+                                 (now, now, lid))
+                    updated.append({"id": lid, "key": key, "scope": scope, "project_id": scope_pid})
+                continue
+
+            if scope == "project":
+                rejected = conn.execute(
+                    "SELECT * FROM lessons WHERE key=? AND scope='project' AND project_id=? AND status='rejected'"
+                    " ORDER BY COALESCE(rejected_ts, 0) DESC, id DESC LIMIT 1",
+                    (key, scope_pid),
+                ).fetchone()
+            else:
+                rejected = conn.execute(
+                    "SELECT * FROM lessons WHERE key=? AND scope='global' AND status='rejected'"
+                    " ORDER BY COALESCE(rejected_ts, 0) DESC, id DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+            if rejected is not None:
+                rts = float(rejected["rejected_ts"] or 0)
+                has_new_user = any(
+                    r["source"] == "user" and float(r["ts"] or 0) > rts for r in frows
+                )
+                if not has_new_user:
+                    skipped_rejected += 1
+                    continue
+
+            tasks = {str(r["task_id"] or r["session_id"] or f"feedback:{r['id']}") for r in frows}
+            sessions = {r["session_id"] for r in frows if r["session_id"]}
+            if len(tasks) < rec_tasks or len(sessions) < rec_sessions:
+                continue
+
+            summary = ""
+            for r in sorted(frows, key=lambda x: (float(x["ts"] or 0), int(x["id"]))):
+                if (r["summary"] or "").strip():
+                    summary = sanitize_text(r["summary"], 1000, collapse=True)
+                    if summary:
+                        break
+            if not summary:
+                cat, slug = key.split(".", 1)
+                summary = sanitize_text(f"{cat}: {slug.replace('-', ' ')}", 1000, collapse=True)
+            ts_values = [float(r["ts"] or now) for r in frows]
+            cur = conn.execute(
+                "INSERT INTO lessons(key,scope,project_id,statement,status,first_seen_ts,last_seen_ts,"
+                "created_ts,updated_ts) VALUES(?,?,?,?, 'candidate', ?,?,?,?)",
+                (key, scope, scope_pid, summary, min(ts_values), max(ts_values), now, now),
+            )
+            lid = int(cur.lastrowid)
+            for f in sorted(frows, key=lambda x: (float(x["ts"] or 0), int(x["id"]))):
+                cur2 = conn.execute(
+                    "INSERT OR IGNORE INTO lesson_evidence(lesson_id,kind,feedback_id,effect,task_id,"
+                    "session_id,project_id,added_ts) VALUES(?, 'feedback', ?, 'supports', ?, ?, ?, ?)",
+                    (lid, int(f["id"]), f["task_id"], f["session_id"], f["project_id"], now),
+                )
+                if cur2.rowcount:
+                    evidence_added += 1
+            _recount_lesson(conn, lid, now)
+            lrow = conn.execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+            insert_event(conn, "lesson.candidate_created", {
+                "lesson_id": lid, "key": key, "scope": scope, "project_id": scope_pid,
+                "statement": summary, "feedback_count": len(frows),
+                "distinct_tasks": int(lrow["distinct_tasks"]),
+                "distinct_sessions": int(lrow["distinct_sessions"]),
+                "distinct_projects": int(lrow["distinct_projects"]),
+            }, project_id=scope_pid, ts=now)
+            created.append({"id": lid, "key": key, "scope": scope,
+                            "project_id": scope_pid, "statement": summary})
+
+    result.update({
+        "created": created, "updated": updated, "disputed": disputed,
+        "evidence_added": evidence_added, "skipped_rejected": skipped_rejected,
+    })
+    return result
+
+
+def _parse_since(raw: str | None, now: float) -> tuple[str, float | None]:
+    s = str(raw or "7d").strip().lower()
+    if s in ("all", "", "0", "none"):
+        return "all", None
+    m = re.match(r"^(\d+)\s*([smhdw])?$", s)
+    if not m:
+        raise EvolveError("invalid --since value (use e.g. 7d, 24h, 30m, all)")
+    n = int(m.group(1))
+    unit = m.group(2) or "d"
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}[unit]
+    return s, now - n * mult
+
+
+def _session_friction_components(conn: sqlite3.Connection, session_id: str,
+                                 start: float | None) -> dict[str, dict[str, Any]]:
+    where = "session_id=?"
+    params: list[Any] = [session_id]
+    if start is not None:
+        where += " AND ts>=?"
+        params.append(start)
+    frows = conn.execute(
+        f"SELECT signal, category, reason, source FROM feedback WHERE {where}", params
+    ).fetchall()
+    neg = sum(1 for r in frows if r["signal"] == "negative"
+              and r["source"] != "auto" and r["category"] not in ("unclassified", "friction"))
+    counts = {k: 0 for k in _FRICTION_COMPONENT_WEIGHTS if k != "corrections"}
+    for r in frows:
+        if r["category"] != "friction":
+            continue
+        comp = _LESSON_FRICTION_REASONS.get(_slug_lesson_reason(r["reason"]))
+        if comp:
+            counts[comp] += 1
+    ewhere = "session_id=? AND type='rewind.undo'"
+    eparams: list[Any] = [session_id]
+    if start is not None:
+        ewhere += " AND ts>=?"
+        eparams.append(start)
+    undo = int(conn.execute(f"SELECT COUNT(*) AS n FROM events WHERE {ewhere}", eparams).fetchone()["n"])
+    out: dict[str, dict[str, Any]] = {}
+    corrections_score = neg * 10 + undo * 8
+    out["corrections"] = {
+        "count": neg, "rewind_undo": undo, "weight": 10, "rewind_undo_weight": 8,
+        "score": corrections_score,
+    }
+    for name, weight in _FRICTION_COMPONENT_WEIGHTS.items():
+        if name == "corrections":
+            continue
+        c = counts.get(name, 0)
+        out[name] = {"count": c, "weight": weight, "score": c * weight}
+    return out
+
+
+def build_report_payload(conn: sqlite3.Connection, cwd: str | None, since: str | None = "7d",
+                         now: float | None = None) -> dict[str, Any]:
+    now = now if now is not None else now_ts()
+    since_raw, start = _parse_since(since, now)
+    root = resolve_project_root(cwd)
+    project = find_project(conn, cwd)
+    project_id = int(project["id"]) if project is not None else None
+    proj_sql = " AND project_id=?" if project_id is not None else ""
+    proj_params: list[Any] = [project_id] if project_id is not None else []
+
+    def ts_filter(col: str = "ts") -> tuple[str, list[Any]]:
+        if start is None:
+            return "", []
+        return f" AND {col}>=?", [start]
+
+    def count_query(table: str, extra: str = "", params: list[Any] | None = None) -> int:
+        tf, tp = ts_filter("ts")
+        sql = f"SELECT COUNT(*) AS n FROM {table} WHERE 1=1{proj_sql}{extra}{tf}"
+        return int(conn.execute(sql, (*proj_params, *(params or []), *tp)).fetchone()["n"])
+
+    feedback_rows = conn.execute(
+        "SELECT * FROM feedback WHERE 1=1" + proj_sql + (" AND ts>=?" if start is not None else "")
+        + " ORDER BY ts DESC, id DESC",
+        (*proj_params, *([start] if start is not None else [])),
+    ).fetchall()
+    by_category: dict[str, int] = {}
+    by_signal: dict[str, int] = {}
+    for r in feedback_rows:
+        by_category[r["category"]] = by_category.get(r["category"], 0) + 1
+        by_signal[r["signal"]] = by_signal.get(r["signal"], 0) + 1
+
+    lesson_filter = " AND (scope='global' OR project_id=?)" if project_id is not None else ""
+    lesson_params: list[Any] = [project_id] if project_id is not None else []
+
+    def lessons_status(status: str) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT * FROM lessons WHERE status=?" + lesson_filter + " ORDER BY updated_ts DESC, id DESC",
+            (status, *lesson_params),
+        ).fetchall()
+        return [lesson_dict(r) for r in rows]
+
+    confirmed_lessons = lessons_status("confirmed")
+    disputed_lessons = lessons_status("disputed")
+    candidate_lessons = lessons_status("candidate")
+
+    # Friction per session (window filtered) for sessions in this project.
+    session_ids: set[str] = set()
+    if project_id is not None:
+        srows = conn.execute("SELECT id, updated_ts, created_ts FROM sessions WHERE project_id=?", (project_id,)).fetchall()
+        for r in srows:
+            if start is None or float(r["updated_ts"] or 0) >= start or float(r["created_ts"] or 0) >= start:
+                session_ids.add(r["id"])
+    for r in feedback_rows:
+        if r["session_id"]:
+            session_ids.add(r["session_id"])
+    tf, tp = ts_filter("ts")
+    ev_ids = conn.execute(
+        "SELECT DISTINCT session_id FROM events WHERE type='rewind.undo' AND session_id IS NOT NULL"
+        + proj_sql + tf, (*proj_params, *tp)
+    ).fetchall()
+    for r in ev_ids:
+        session_ids.add(r["session_id"])
+
+    by_session: list[dict[str, Any]] = []
+    session_components: list[dict[str, dict[str, Any]]] = []
+    for sid in sorted(session_ids):
+        comps = _session_friction_components(conn, sid, start)
+        score = min(100, sum(int(c["score"]) for c in comps.values()))
+        session_components.append(comps)
+        by_session.append({"session_id": sid, "score": score, "components": comps})
+    scores = [int(s["score"]) for s in by_session]
+    n_sessions = len(scores)
+    avg_score = round(sum(scores) / n_sessions, 3) if n_sessions else 0.0
+    med_score = round(float(statistics.median(scores)), 3) if n_sessions else 0.0
+    component_agg: dict[str, dict[str, Any]] = {}
+    for name, weight in _FRICTION_COMPONENT_WEIGHTS.items():
+        total_count = 0
+        total_score = 0
+        extra_field = None
+        for comps in session_components:
+            c = comps[name]
+            total_count += int(c["count"])
+            total_score += int(c["score"])
+            if name == "corrections":
+                extra_field = (extra_field or 0) + int(c.get("rewind_undo", 0))
+        item: dict[str, Any] = {
+            "total_count": total_count,
+            "average_count": round(total_count / n_sessions, 3) if n_sessions else 0.0,
+            "weight": weight,
+            "average_score": round(total_score / n_sessions, 3) if n_sessions else 0.0,
+        }
+        if name == "corrections":
+            item["rewind_undo_count"] = int(extra_field or 0)
+            item["rewind_undo_weight"] = 8
+        component_agg[name] = item
+
+    resync = sync_summary(conn)
+    return {
+        "project": ({"id": project_id, "root": project["root"], "name": project["name"]}
+                    if project is not None else
+                    {"id": None, "root": root, "name": os.path.basename(root) or root}),
+        "generated_ts": now,
+        "since": since_raw,
+        "window": {"start_ts": start, "end_ts": now,
+                   "seconds": None if start is None else int(now - start)},
+        "learning_enabled": learning_enabled(conn),
+        "counts": {
+            "sessions": n_sessions,
+            "snapshots": count_query("session_snapshots"),
+            "decisions_active": int(conn.execute(
+                "SELECT COUNT(*) AS n FROM decisions WHERE status='active'" + proj_sql,
+                proj_params,
+            ).fetchone()["n"]),
+            "feedback": len(feedback_rows),
+            "feedback_negative": sum(1 for r in feedback_rows
+                                     if r["signal"] == "negative" and r["source"] != "auto"),
+            "lessons_confirmed": len(confirmed_lessons),
+            "lessons_disputed": len(disputed_lessons),
+            "lessons_candidates": len(candidate_lessons),
+            "events": count_query("events"),
+            "rewind_undo": int(conn.execute(
+                "SELECT COUNT(*) AS n FROM events WHERE type='rewind.undo'" + proj_sql + tf,
+                (*proj_params, *tp),
+            ).fetchone()["n"]),
+        },
+        "feedback": {
+            "total": len(feedback_rows),
+            "by_category": by_category,
+            "by_signal": by_signal,
+            "recent": [{
+                "id": int(r["id"]), "ts": r["ts"], "session_id": r["session_id"],
+                "source": r["source"], "category": r["category"], "signal": r["signal"],
+                "reason": r["reason"], "summary": r["summary"],
+            } for r in feedback_rows[:20]],
+        },
+        "lessons": {
+            "confirmed": [{"id": l["id"], "key": l["key"], "scope": l["scope"],
+                           "statement": l["statement"], "updated_ts": l["updated_ts"]}
+                          for l in confirmed_lessons],
+            "disputed": [{"id": l["id"], "key": l["key"], "scope": l["scope"],
+                          "statement": l["statement"], "updated_ts": l["updated_ts"]}
+                         for l in disputed_lessons],
+            "candidates_count": len(candidate_lessons),
+        },
+        "friction": {
+            "sessions": n_sessions,
+            "average_score": avg_score,
+            "median_score": med_score,
+            "components": component_agg,
+            "by_session": by_session[:100],
+        },
+        "sync": resync,
+    }
+
+
 # --------------------------------------------------------------------------- CLI command implementations
 
 
@@ -2691,6 +3309,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         "sessions": int(conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"]),
         "snapshots": int(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots").fetchone()["n"]),
         "decisions": int(conn.execute("SELECT COUNT(*) AS n FROM decisions").fetchone()["n"]),
+        "feedback": int(conn.execute("SELECT COUNT(*) AS n FROM feedback").fetchone()["n"]),
+        "lessons": int(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"]),
         "events": int(conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]),
         "telemetry": int(conn.execute("SELECT COUNT(*) AS n FROM telemetry").fetchone()["n"]),
     }
@@ -2718,7 +3338,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
     print(f"Identity: {ident['name']} v{ident['version']} ({ident['identity_id']})")
     print(f"Store: {store_dir()} ({db_bytes} bytes, sessions={counts['sessions']}, "
-          f"snapshots={counts['snapshots']}, decisions={counts['decisions']}, events={counts['events']}, "
+          f"snapshots={counts['snapshots']}, decisions={counts['decisions']}, "
+          f"feedback={counts['feedback']}, lessons={counts['lessons']}, events={counts['events']}, "
           f"telemetry={counts['telemetry']})")
     print(f"Project: {payload['project']['name']} ({payload['project']['root']})")
     if project_disabled:
@@ -3153,6 +3774,387 @@ def cmd_session(args: argparse.Namespace) -> int:
             print(f"attached session {args.session} to workstream {ws_d['key']} — {ws_d['name']}")
         return 0
     raise EvolveError(f"unknown session subcommand {sub!r}")
+
+
+def cmd_feedback(args: argparse.Namespace) -> int:
+    conn = connect()
+    sub = args.feedback_cmd
+    cwd = _cwd(args)
+    now = now_ts()
+    if sub == "add":
+        category = str(args.category or "").strip().lower()
+        if category not in FEEDBACK_CATEGORIES:
+            raise EvolveError("invalid category; expected one of: " + ", ".join(FEEDBACK_CATEGORIES))
+        signal = str(args.signal or "").strip().lower()
+        if signal not in FEEDBACK_SIGNALS:
+            raise EvolveError("invalid signal; expected one of: " + ", ".join(FEEDBACK_SIGNALS))
+        reason_slug = _slug_lesson_reason(args.reason)
+        if not reason_slug:
+            raise EvolveError("reason must contain letters or digits (short slug, e.g. minimal-change)")
+        source = args.source or "agent"
+        summary = sanitize_text(args.summary, 300, collapse=True) if args.summary is not None else None
+        if summary == "":
+            summary = None
+        task_id = sanitize_text(args.task_id, 100, collapse=True) if args.task_id else None
+        message_id = sanitize_text(args.message_id, 200, collapse=True) if args.message_id else None
+        if args.effect is not None and args.lesson is None:
+            raise EvolveError("--effect requires --lesson ID")
+        effect = args.effect if args.effect is not None else ("supports" if args.lesson is not None else None)
+        if effect is not None and effect not in FEEDBACK_EFFECTS:
+            raise EvolveError("effect must be supports or contradicts")
+        with write_txn(conn):
+            project = ensure_project(conn, cwd, now)
+            project_id = int(project["id"])
+            workstream_id = None
+            if args.session:
+                sess = get_session(conn, args.session)
+                if sess is None:
+                    sess = ensure_session(conn, args.session, project_id, now)
+                elif int(sess["project_id"]) != project_id:
+                    raise EvolveError("session belongs to a different project")
+                else:
+                    conn.execute("UPDATE sessions SET updated_ts=? WHERE id=?", (now, args.session))
+                workstream_id = sess["workstream_id"]
+            lesson = None
+            if args.lesson is not None:
+                lesson = conn.execute("SELECT * FROM lessons WHERE id=?", (args.lesson,)).fetchone()
+                if lesson is None:
+                    raise EvolveError(f"lesson #{args.lesson} does not exist")
+                if lesson["scope"] == "project" and lesson["project_id"] is not None \
+                        and int(lesson["project_id"]) != project_id:
+                    raise EvolveError(f"lesson #{args.lesson} belongs to a different project")
+            cur = conn.execute(
+                "INSERT INTO feedback(ts,session_id,project_id,workstream_id,task_id,user_message_id,"
+                "source,category,signal,reason,summary,requires_validation,created_ts)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (now, args.session, project_id, workstream_id, task_id, message_id,
+                 source, category, signal, reason_slug, summary, 1, now),
+            )
+            fid = int(cur.lastrowid)
+            insert_event(conn, "feedback.recorded", {
+                "feedback_id": fid, "category": category, "signal": signal, "reason": reason_slug,
+                "source": source, "requires_validation": 1,
+                "lesson_id": int(args.lesson) if args.lesson is not None else None,
+                "effect": effect,
+            }, session_id=args.session, project_id=project_id, ts=now)
+            linked_effect = None
+            disputed_now = False
+            if lesson is not None:
+                assert effect is not None
+                _inserted, disputed_now = _add_feedback_evidence(
+                    conn, int(args.lesson), fid, effect, task_id=task_id,
+                    session_id=args.session, project_id=project_id, note=summary, ts=now,
+                )
+                linked_effect = effect
+            row = conn.execute("SELECT * FROM feedback WHERE id=?", (fid,)).fetchone()
+            out = feedback_dict(row)
+            out["key"] = _feedback_lesson_key(category, reason_slug)
+            if lesson is not None:
+                out["lesson_id"] = int(args.lesson)
+                out["effect"] = linked_effect
+                out["disputed"] = disputed_now
+        if args.json:
+            json_dump(out)
+        else:
+            extra = f" -> lesson #{out['lesson_id']} ({out.get('effect')})" if lesson is not None else ""
+            print(f"saved feedback #{out['id']} [{out['source']}] {out['category']}/{out['signal']} "
+                  f"{out['reason']}{extra}")
+        return 0
+
+    if sub == "list":
+        where: list[str] = []
+        params: list[Any] = []
+        if args.session:
+            where.append("session_id=?")
+            params.append(args.session)
+        if getattr(args, "category", None):
+            where.append("category=?")
+            params.append(args.category)
+        limit = max(1, min(1000, int(args.limit or 100)))
+        sql = "SELECT * FROM feedback"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+        params.append(limit)
+        rows = conn.execute(sql, params).fetchall()
+        out = [feedback_dict(r) for r in rows]
+        if args.json:
+            json_dump(out)
+        elif not out:
+            print("no feedback")
+        else:
+            for f in out:
+                summary = _collapse(f.get("summary") or "")
+                print(f"#{f['id']} [{f['source']}] {f['category']}/{f['signal']} {f['reason']}"
+                      + (f" — {summary}" if summary else ""))
+        return 0
+
+    raise EvolveError(f"unknown feedback subcommand {sub!r}")
+
+
+def cmd_reflect(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args) if getattr(args, "cwd", None) else None
+    res = reflect_feedback(conn, session_id=getattr(args, "session", None), cwd=cwd)
+    if args.json:
+        json_dump(res)
+    elif res.get("skipped"):
+        print(f"reflect skipped: {res['skipped']}")
+    else:
+        print(f"reflect: processed={res['processed']} created={len(res['created'])} "
+              f"updated={len(res['updated'])} disputed={len(res['disputed'])} "
+              f"evidence_added={res['evidence_added']}")
+        for c in res["created"]:
+            print(f"  candidate #{c['id']} [{c['scope']}] {c['key']}: {c['statement']}")
+        for d in res["disputed"]:
+            print(f"  disputed lesson #{d}")
+    return 0
+
+
+def cmd_learn(args: argparse.Namespace) -> int:
+    conn = connect()
+    sub = args.learn_cmd
+    cwd = _cwd(args) if getattr(args, "cwd", None) else os.getcwd()
+    now = now_ts()
+
+    def _fetch_lessons(where: str = "", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM lessons"
+        if where:
+            sql += " WHERE " + where
+        sql += " ORDER BY updated_ts DESC, id DESC"
+        return [lesson_dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    if sub == "candidates":
+        out = _fetch_lessons("status IN ('candidate','disputed')")
+        if args.json:
+            json_dump(out)
+        elif not out:
+            print("no lesson candidates")
+        else:
+            for l in out:
+                print(f"#{l['id']} [{l['status']}] {l['key']} ({l['scope']}): {l['statement']} "
+                      f"(supports={l['supporting_evidence']} contradicts={l['contradicting_evidence']} "
+                      f"tasks={l['distinct_tasks']} sessions={l['distinct_sessions']})")
+        return 0
+
+    if sub == "list":
+        where: list[str] = []
+        params: list[Any] = []
+        if args.status:
+            where.append("status=?")
+            params.append(args.status)
+        if args.scope:
+            where.append("scope=?")
+            params.append(args.scope)
+        if args.key:
+            where.append("key=?")
+            params.append(args.key)
+        out = _fetch_lessons(" AND ".join(where), tuple(params))
+        if args.json:
+            json_dump(out)
+        elif not out:
+            print("no lessons")
+        else:
+            for l in out:
+                print(f"#{l['id']} [{l['status']}] {l['key']} ({l['scope']}): {l['statement']}")
+        return 0
+
+    if sub == "show":
+        row = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+        if row is None:
+            raise EvolveError(f"lesson #{args.id} does not exist")
+        lesson = lesson_dict(row)
+        evidence = _lesson_evidence_rows(conn, args.id)
+        payload = {"lesson": lesson, "evidence": evidence}
+        if args.json:
+            json_dump(payload)
+        else:
+            print(f"Lesson #{lesson['id']} [{lesson['status']}] {lesson['key']} ({lesson['scope']})")
+            print(f"Statement: {lesson['statement']}")
+            print(f"Evidence: supports={lesson['supporting_evidence']} "
+                  f"contradicts={lesson['contradicting_evidence']} tasks={lesson['distinct_tasks']} "
+                  f"sessions={lesson['distinct_sessions']} projects={lesson['distinct_projects']} "
+                  f"confirmations={lesson['user_confirmations']}")
+            print(f"Validated: {fmt_time(lesson['last_validated_ts']) if lesson['last_validated_ts'] else '—'} | "
+                  f"memo: {lesson['memo_key'] or '—'} ({lesson['memo_sync_state']})")
+            if lesson.get("reject_reason"):
+                print(f"Rejected: {lesson['reject_reason']}")
+            for e in evidence:
+                fb = e.get("feedback") or {}
+                summary = _collapse(fb.get("summary") or e.get("note") or "")
+                print(f"  - {e['kind']} {e['effect']} ses={e['session_id'] or '—'} "
+                      f"{fb.get('category', '')} {fb.get('signal', '')} {fb.get('reason', '')}"
+                      + (f": {summary}" if summary else ""))
+        return 0
+
+    if sub == "confirm":
+        if getattr(args, "scope_global", False) and getattr(args, "scope_project", False):
+            raise EvolveError("--global and --project are mutually exclusive")
+        new_version = 0
+        with write_txn(conn):
+            row = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+            if row is None:
+                raise EvolveError(f"lesson #{args.id} does not exist")
+            if row["status"] in ("rejected", "superseded"):
+                raise EvolveError(f"lesson #{args.id} cannot be confirmed (status={row['status']})")
+            new_scope = row["scope"]
+            new_project_id = row["project_id"]
+            if getattr(args, "scope_global", False):
+                new_scope, new_project_id = "global", None
+            elif getattr(args, "scope_project", False):
+                new_scope = "project"
+                if row["project_id"] is not None:
+                    new_project_id = int(row["project_id"])
+                else:
+                    proj = find_project(conn, cwd)
+                    if proj is None:
+                        raise EvolveError("no project found for --project scope")
+                    new_project_id = int(proj["id"])
+            if new_scope == "project" and new_project_id is None:
+                raise EvolveError("project-scoped lesson requires a project")
+            if new_scope != row["scope"] or new_project_id != row["project_id"]:
+                if new_scope == "global":
+                    conflict = conn.execute(
+                        "SELECT id FROM lessons WHERE key=? AND scope='global'"
+                        " AND status IN ('candidate','confirmed','disputed') AND id!=?",
+                        (row["key"], args.id),
+                    ).fetchone()
+                else:
+                    conflict = conn.execute(
+                        "SELECT id FROM lessons WHERE key=? AND scope='project' AND project_id=?"
+                        " AND status IN ('candidate','confirmed','disputed') AND id!=?",
+                        (row["key"], new_project_id, args.id),
+                    ).fetchone()
+                if conflict is not None:
+                    raise EvolveError(f"another active lesson #{conflict['id']} already uses this key/scope")
+            if args.statement is None:
+                if row["status"] == "disputed":
+                    raise EvolveError("confirming a disputed lesson requires --statement")
+                statement = row["statement"]
+            else:
+                statement = sanitize_text(args.statement, 1000, collapse=True)
+                if not statement:
+                    raise EvolveError("--statement must not be empty")
+            if not statement:
+                raise EvolveError("lesson statement must not be empty")
+            conn.execute(
+                "UPDATE lessons SET scope=?, project_id=?, statement=?, status='confirmed',"
+                " confirmed_ts=?, rejected_ts=NULL, reject_reason=NULL, updated_ts=? WHERE id=?",
+                (new_scope, new_project_id, statement, now, now, args.id),
+            )
+            existing_conf = conn.execute(
+                "SELECT id FROM lesson_evidence WHERE lesson_id=? AND kind='user_confirmation'",
+                (args.id,),
+            ).fetchone()
+            if existing_conf is not None:
+                conn.execute(
+                    "UPDATE lesson_evidence SET added_ts=?, note=?, project_id=? WHERE id=?",
+                    (now, "re-confirmed by user", new_project_id, int(existing_conf["id"])),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO lesson_evidence(lesson_id,kind,effect,project_id,note,added_ts)"
+                    " VALUES(?, 'user_confirmation', 'supports', ?, 'confirmed by user', ?)",
+                    (args.id, new_project_id, now),
+                )
+            _recount_lesson(conn, args.id, now)
+            row2 = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+            new_version = _snapshot_identity_version(conn, f"lesson confirmed #{args.id}", ts=now)
+            _enqueue_lesson_pref_sync(conn, row2, "pref_set", now, version_tag=new_version,
+                                      text=statement)
+            insert_event(conn, "lesson.confirmed", {
+                "lesson_id": int(args.id), "key": row2["key"], "scope": new_scope,
+                "statement": statement, "memo_key": "evolve-" + str(row2["key"]),
+                "identity_version": new_version,
+            }, project_id=new_project_id, ts=now)
+            final_row = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+        sync_res = run_sync(conn, cwd=_cwd(args) if getattr(args, "cwd", None) else None)
+        ok = int(sync_res.get("failed", 0)) == 0
+        final_row = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+        payload = {
+            "ok": ok, "lesson": lesson_dict(final_row), "identity_version": new_version,
+            "sync": sync_res,
+        }
+        if args.json:
+            json_dump(payload)
+        else:
+            if ok:
+                print(f"confirmed lesson #{final_row['id']} ({final_row['key']}); memo sync ok")
+            else:
+                print(f"confirmed locally; memo sync failed: see 'evolve sync' ({final_row['id']})")
+        return 0 if ok else 1
+
+    if sub == "reject":
+        reason = sanitize_text(args.reason, 500, collapse=True)
+        if not reason:
+            raise EvolveError("reject requires a non-empty --reason")
+        had_pref = False
+        with write_txn(conn):
+            row = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+            if row is None:
+                raise EvolveError(f"lesson #{args.id} does not exist")
+            if row["status"] == "rejected":
+                raise EvolveError(f"lesson #{args.id} is already rejected")
+            had_pref = row["status"] == "confirmed" or bool(row["memo_key"])
+            conn.execute(
+                "UPDATE lessons SET status='rejected', rejected_ts=?, reject_reason=?, updated_ts=?"
+                " WHERE id=?",
+                (now, reason, now, args.id),
+            )
+            row2 = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+            if had_pref:
+                tag = _lesson_op_version_tag(conn, args.id)
+                _enqueue_lesson_pref_sync(conn, row2, "pref_remove", now, version_tag=tag)
+            insert_event(conn, "lesson.rejected", {
+                "lesson_id": int(args.id), "key": row2["key"], "reason": reason,
+                "had_memo_pref": had_pref,
+            }, project_id=row2["project_id"], ts=now)
+            final_row = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+        if had_pref:
+            sync_res = run_sync(conn, cwd=_cwd(args) if getattr(args, "cwd", None) else None)
+        else:
+            sync_res = {"processed": 0, "applied": 0, "reconciled": 0, "failed": 0,
+                        "skipped": 0, "ops": [], "drift": []}
+        ok = int(sync_res.get("failed", 0)) == 0
+        final_row = conn.execute("SELECT * FROM lessons WHERE id=?", (args.id,)).fetchone()
+        payload = {"ok": ok, "lesson": lesson_dict(final_row), "had_memo_pref": had_pref,
+                   "sync": sync_res}
+        if args.json:
+            json_dump(payload)
+        else:
+            print(f"rejected lesson #{final_row['id']} ({final_row['key']}): {reason}")
+            if had_pref and not ok:
+                print("memo pref removal sync failed; retry: evolve sync")
+        return 0 if ok else 1
+
+    raise EvolveError(f"unknown learn subcommand {sub!r}")
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    conn = connect()
+    cwd = _cwd(args)
+    payload = build_report_payload(conn, cwd, since=getattr(args, "since", "7d"))
+    if args.json:
+        json_dump(payload)
+        return 0
+    proj = payload["project"]
+    counts = payload["counts"]
+    fr = payload["friction"]
+    print(f"Cooperation report for {proj['name']} (since {payload['since']})")
+    print(f"  Sessions: {counts['sessions']} | snapshots: {counts['snapshots']} | "
+          f"active decisions: {counts['decisions_active']}")
+    print(f"  Feedback: {counts['feedback']} (negative {counts['feedback_negative']}) | "
+          f"lessons: confirmed={counts['lessons_confirmed']} disputed={counts['lessons_disputed']} "
+          f"candidates={counts['lessons_candidates']}")
+    print(f"  Rewind undo: {counts['rewind_undo']} | events: {counts['events']}")
+    print(f"Collaboration Friction Score: average={fr['average_score']} median={fr['median_score']} "
+          f"(sessions={fr['sessions']})")
+    for name, c in fr["components"].items():
+        print(f"  {name}: count={c['total_count']} avg_score={c['average_score']} weight={c['weight']}")
+    sync = payload["sync"]
+    print(f"  Sync: pending={sync['pending']} failed={sync['failed']} applied={sync['applied']} "
+          f"reconciled={sync['reconciled']}")
+    return 0
 
 
 def _identity_version_rows(conn: sqlite3.Connection, include_profile: bool = False) -> list[dict[str, Any]]:
@@ -3725,6 +4727,20 @@ def cmd_context(args: argparse.Namespace) -> int:
                     "text": f"decision #{d['id']}: {d['decision']} (reasons: {'; '.join(reasons) or '—'}; "
                             f"alternatives: {'; '.join(alts) or '—'})",
                 })
+        for lr in conn.execute(
+            "SELECT * FROM lessons WHERE (scope='global' OR project_id=?)"
+            " AND status IN ('confirmed','disputed','candidate')"
+            " ORDER BY CASE WHEN scope='project' THEN 0 ELSE 1 END, updated_ts DESC, id DESC",
+            (project_id,),
+        ).fetchall():
+            hay = " ".join([lr["key"] or "", lr["statement"] or "", lr["reject_reason"] or ""])
+            score = len(q & tokenize(hay)) if q else 1
+            if score:
+                results.append({
+                    "type": "lesson", "id": int(lr["id"]), "score": score,
+                    "status": lr["status"], "key": lr["key"],
+                    "text": f"lesson #{lr['id']} [{lr['status']}] ({lr['key']}): {lr['statement']}",
+                })
         u = _load_understanding(conn, project_id)
         if u:
             ul = _understanding_line(u)
@@ -3868,6 +4884,31 @@ def cmd__ingest(args: argparse.Namespace) -> int:
                 )
                 if cur.rowcount:
                     summary["evidence"] += 1
+                    if etype == "rewind.undo":
+                        event_id = int(cur.lastrowid)
+                        already = conn.execute(
+                            "SELECT id FROM feedback WHERE target_event_id=? AND source='auto'"
+                            " AND reason='rewind_undo' LIMIT 1", (event_id,)
+                        ).fetchone()
+                        if already is None:
+                            sess_row = get_session(conn, session_id) if session_id else None
+                            ws_id = sess_row["workstream_id"] if sess_row is not None else None
+                            task_id = str(ws_id) if ws_id is not None else session_id
+                            action = _collapse(str(payload.get("action") or "undo"))[:40]
+                            draft_summary = sanitize_text(f"rewind.{action}", 300, collapse=True)
+                            cur_f = conn.execute(
+                                "INSERT INTO feedback(ts,session_id,project_id,workstream_id,task_id,"
+                                "target_event_id,source,category,signal,reason,summary,requires_validation,"
+                                "created_ts) VALUES(?,?,?,?,?,?, 'auto', 'unclassified', 'negative',"
+                                " 'rewind_undo', ?, 1, ?)",
+                                (ts, session_id, project_id, ws_id, task_id, event_id,
+                                 draft_summary, now),
+                            )
+                            insert_event(conn, "feedback.recorded", {
+                                "feedback_id": int(cur_f.lastrowid), "category": "unclassified",
+                                "signal": "negative", "reason": "rewind_undo", "source": "auto",
+                                "requires_validation": 1, "target_event_id": event_id,
+                            }, session_id=session_id, project_id=project_id, ts=now)
                 continue
             cur = conn.execute(
                 "INSERT OR IGNORE INTO telemetry(ts,session_id,project_id,type,payload_json,source_event_id)"
@@ -4000,6 +5041,7 @@ def cmd_forget(args: argparse.Namespace) -> int:
     if not any((args.session, args.event is not None, args.project, args.all)):
         raise EvolveError("forget needs at least one of --session, --event, --project, --all")
     now = now_ts()
+    project_forget_sync: tuple[str, bool] | None = None
     with write_txn(conn):
         if args.session:
             sid = args.session
@@ -4059,6 +5101,30 @@ def cmd_forget(args: argparse.Namespace) -> int:
                 raise EvolveError("project not found for --project forget")
             pid = int(project["id"])
             root = project["root"]
+            # Existing project-scoped sync ops are dropped; confirmed/disputed project lessons with a
+            # mem pref get a fresh pref_remove outbox op (created after collecting old ids).
+            old_project_op_ids: list[int] = []
+            for op in conn.execute("SELECT id, payload_json, desired_state_json FROM sync_operations").fetchall():
+                pr = ""
+                for raw in (op["payload_json"], op["desired_state_json"]):
+                    try:
+                        obj = json.loads(raw)
+                        pr = str(obj.get("project_root") or "")
+                        if pr:
+                            break
+                    except Exception:
+                        pass
+                if pr and os.path.realpath(pr) == os.path.realpath(root):
+                    old_project_op_ids.append(int(op["id"]))
+            pref_remove_count = 0
+            for lrow in conn.execute(
+                "SELECT * FROM lessons WHERE project_id=? AND status IN ('confirmed','disputed')"
+                " AND memo_key IS NOT NULL", (pid,)
+            ).fetchall():
+                tag = _lesson_op_version_tag(conn, int(lrow["id"]))
+                _enqueue_lesson_pref_sync(conn, lrow, "pref_remove", now, version_tag=tag)
+                pref_remove_count += 1
+            project_forget_sync = (root, pref_remove_count > 0)
             project_lessons = {
                 int(r["id"]) for r in conn.execute("SELECT id FROM lessons WHERE project_id=?", (pid,)).fetchall()
             }
@@ -4085,20 +5151,10 @@ def cmd_forget(args: argparse.Namespace) -> int:
                 else:
                     cur = conn.execute(f"DELETE FROM {table} WHERE project_id=?", (pid,))
                 bump(table, cur.rowcount)
-            # Drop sync ops belonging to this project.
-            for op in conn.execute("SELECT id, payload_json, desired_state_json FROM sync_operations").fetchall():
-                pr = ""
-                for raw in (op["payload_json"], op["desired_state_json"]):
-                    try:
-                        obj = json.loads(raw)
-                        pr = str(obj.get("project_root") or "")
-                        if pr:
-                            break
-                    except Exception:
-                        pass
-                if pr and os.path.realpath(pr) == os.path.realpath(root):
-                    cur = conn.execute("DELETE FROM sync_operations WHERE id=?", (op["id"],))
-                    bump("sync_operations", cur.rowcount)
+            # Drop old sync ops belonging to this project (new pref_remove ops were created above).
+            for op_id in old_project_op_ids:
+                cur = conn.execute("DELETE FROM sync_operations WHERE id=?", (op_id,))
+                bump("sync_operations", cur.rowcount)
             cur = conn.execute("DELETE FROM projects WHERE id=?", (pid,))
             bump("projects", cur.rowcount)
         if args.all:
@@ -4121,10 +5177,15 @@ def cmd_forget(args: argparse.Namespace) -> int:
                 (PRIMARY_IDENTITY, 1, ts, "initial",
                  json.dumps(default_profile, ensure_ascii=False, separators=(",", ":"))),
             )
+    payload: dict[str, Any] = {"forgot": counts, "hard": bool(args.hard)}
+    if project_forget_sync is not None and project_forget_sync[1]:
+        payload["sync"] = run_sync(conn, cwd=project_forget_sync[0])
     if args.json:
-        json_dump({"forgot": counts, "hard": bool(args.hard)})
+        json_dump(payload)
     else:
         print("forgot: " + (", ".join(f"{k}={v}" for k, v in counts.items() if v) or "nothing"))
+        if payload.get("sync") and payload["sync"].get("failed"):
+            print("memo pref removal sync failed for some lessons; retry: evolve sync")
     return 0
 
 
@@ -4349,6 +5410,54 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--no-open", action="store_true")
     sp.set_defaults(func=cmd_web)
+
+    fsp = sub.add_parser("feedback", help="record and list categorized collaboration feedback")
+    fsub = fsp.add_subparsers(dest="feedback_cmd", required=True)
+    p = fsub.add_parser("add", help="record categorized feedback (optionally link to a lesson)")
+    p.add_argument("--category", required=True)
+    p.add_argument("--signal", required=True)
+    p.add_argument("--reason", required=True)
+    p.add_argument("--summary")
+    p.add_argument("--session")
+    p.add_argument("--source", choices=("auto", "agent", "user"), default="agent")
+    p.add_argument("--task-id")
+    p.add_argument("--message-id")
+    p.add_argument("--lesson", type=int)
+    p.add_argument("--effect", choices=FEEDBACK_EFFECTS)
+    add_cwd(p); add_json(p); p.set_defaults(func=cmd_feedback)
+    p = fsub.add_parser("list", help="list feedback (newest first)")
+    p.add_argument("--session"); p.add_argument("--category")
+    p.add_argument("--limit", type=int, default=100)
+    add_json(p); p.set_defaults(func=cmd_feedback)
+
+    sp = sub.add_parser("reflect", help="run the Reflection Engine over categorized feedback")
+    sp.add_argument("--session"); add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_reflect)
+
+    lsp2 = sub.add_parser("learn", help="inspect and confirm/reject lesson candidates (confirm/reject are CLI-only)")
+    lsub2 = lsp2.add_subparsers(dest="learn_cmd", required=True)
+    p = lsub2.add_parser("candidates", help="list candidate and disputed lessons awaiting review")
+    add_json(p); p.set_defaults(func=cmd_learn)
+    p = lsub2.add_parser("list", help="list lessons (optional status/scope/key filters)")
+    p.add_argument("--status", choices=("candidate", "confirmed", "rejected", "superseded", "disputed"))
+    p.add_argument("--scope", choices=("global", "project"))
+    p.add_argument("--key"); add_json(p); p.set_defaults(func=cmd_learn)
+    p = lsub2.add_parser("show", help="show a lesson with counters and evidence")
+    p.add_argument("id", type=int, metavar="ID")
+    add_json(p); p.set_defaults(func=cmd_learn)
+    p = lsub2.add_parser("confirm", help="confirm a lesson and sync its memo pref (CLI-only)")
+    p.add_argument("id", type=int, metavar="ID")
+    p.add_argument("--statement")
+    p.add_argument("--global", dest="scope_global", action="store_true")
+    p.add_argument("--project", dest="scope_project", action="store_true")
+    add_cwd(p); add_json(p); p.set_defaults(func=cmd_learn)
+    p = lsub2.add_parser("reject", help="reject a lesson and remove its memo pref if one exists (CLI-only)")
+    p.add_argument("id", type=int, metavar="ID")
+    p.add_argument("--reason", required=True)
+    add_cwd(p); add_json(p); p.set_defaults(func=cmd_learn)
+
+    sp = sub.add_parser("report", help="collaboration report with Collaboration Friction Score components")
+    sp.add_argument("--since", default="7d")
+    add_cwd(sp); add_json(sp); sp.set_defaults(func=cmd_report)
 
     sp = sub.add_parser("events", help="list long-lived collaboration evidence")
     sp.add_argument("--session"); sp.add_argument("--type"); sp.add_argument("--limit", type=int, default=50)

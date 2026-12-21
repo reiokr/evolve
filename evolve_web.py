@@ -205,6 +205,11 @@ def build_sync(conn) -> dict[str, Any]:
     return {"summary": ev.sync_summary(conn), "operations": items, "count": len(items)}
 
 
+def build_report(conn, qs: dict[str, list[str]], cwd: str) -> dict[str, Any]:
+    since = (qs.get("since") or ["7d"])[0]
+    return ev.build_report_payload(conn, cwd, since=since)
+
+
 def build_live(conn, cwd: str) -> dict[str, Any]:
     return {"status": "ok", "read_only": True, "ts": time.time(), "project_root": ev.resolve_project_root(cwd)}
 
@@ -267,7 +272,7 @@ class EvolveHandler(BaseHTTPRequestHandler):
                 return
             known = {
                 "/api/overview", "/api/sessions", "/api/snapshots", "/api/decisions",
-                "/api/events", "/api/understanding", "/api/profile", "/api/sync",
+                "/api/events", "/api/understanding", "/api/profile", "/api/sync", "/api/report",
             }
             if path not in known:
                 self._json(404, {"error": "not found"})
@@ -287,6 +292,8 @@ class EvolveHandler(BaseHTTPRequestHandler):
                 payload = build_understanding(conn, cwd)
             elif path == "/api/profile":
                 payload = build_profile(conn, cwd)
+            elif path == "/api/report":
+                payload = build_report(conn, qs, cwd)
             else:
                 payload = build_sync(conn)
             self._json(200, payload)

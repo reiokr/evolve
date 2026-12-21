@@ -1,6 +1,6 @@
 # Evolve hindamine — etapp 1 (MVP)
 
-> **Märkus (2026-12-20):** see dokument on etapp 1 päris eval-i ajalooline tulemus. Pärast seda on valminud **etapp 2** (identiteet/profiil, Shared Understanding, `evolve web`, disable/learning off, skeem v3) ja testid on nüüd 35 testi `tests/test_evolve.py` + 2 testi `tests/test_web.py` (Python) ning 14 testi `tests/test_plugin.ts`; vt `README.md` ja `docs/architecture.md` v0.4. Etapp 3 (tagasiside/õppetunnid) on järgmine.
+> **Märkus (2026-12-20):** see dokument on etapp 1 päris eval-i ajalooline tulemus. Pärast seda on valminud **etapp 2** (identiteet/profiil, Shared Understanding, `evolve web`, disable/learning off, skeem v3) ja **etapp 3** (tagasiside, Reflection/õppetunnid, `disputed`, memo outbox kinnitamine/tagasilükkamine, koostööraport + Collaboration Friction Score, plugin `record_feedback`/auto-reflect) ning testid on nüüd 42 testi `tests/test_evolve.py` + 2 testi `tests/test_web.py` (Python kokku 44) ning 16 testi `tests/test_plugin.ts`; vt `README.md` ja `docs/architecture.md` v0.5. Etapp 4 (tingimuslikud strateegiad/eksperiment) on järgmine.
 
 **Läbiviimise kuupäev:** 2026-12-20
 **Keskkond:** OpenCode **2.6.4** + Memo (25 Python / 12 plugin testi) + Rewind (60 Python / 12 plugin testi) + Evolve (27 Python / 13 plugin testi)
