@@ -10,7 +10,9 @@
 // All heavy lifting lives in the `evolve` CLI (Python, stdlib only).
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
 
 function canonicalDir(dir: string): string {
   try {
@@ -21,7 +23,19 @@ function canonicalDir(dir: string): string {
 }
 
 function evolveBin(): string {
-  return process.env.EVOLVE_BIN || "/home/rk/.local/bin/evolve";
+  const explicit = process.env.EVOLVE_BIN;
+  if (explicit) return explicit;
+  const homeBin = join(process.env.HOME || homedir(), ".local", "bin", "evolve");
+  const pathDirs = String(process.env.PATH || "").split(delimiter).filter(Boolean);
+  for (const candidate of [homeBin, ...pathDirs.map((dir) => join(dir, "evolve"))]) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return homeBin;
 }
 const SYNTHETIC_KEY = "evolve";
 const MEMO_SYNTHETIC_KEY = "memo";

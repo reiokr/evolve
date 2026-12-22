@@ -43,9 +43,9 @@ if [ -f "$MD_SRC" ]; then
   echo "copied:  $MD_DST"
 fi
 
-if ! grep -q "/home/rk/.config/opencode/evolve.md" "${CFG_DIR}/opencode.jsonc" 2>/dev/null; then
+if ! grep -Fq "${CFG_DIR}/evolve.md" "${CFG_DIR}/opencode.jsonc" 2>/dev/null; then
   echo
-  echo "NOTE: add \"/home/rk/.config/opencode/evolve.md\" to instructions in"
+  echo "NOTE: add \"${CFG_DIR}/evolve.md\" to instructions in"
   echo "      ${CFG_DIR}/opencode.jsonc (back it up first), then run: opencode reload"
 fi
 

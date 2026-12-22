@@ -28,7 +28,7 @@ cd ~/projektid/evolve
 | `~/.config/opencode/plugin/evolve.ts` | **koopia** projektist | OpenCode'i pluginilaadija vahemälu on tee järgi; pärast `plugin/evolve.ts` muutmist käivita uuesti `./install.sh` |
 | `~/.config/opencode/evolve.md` | koopia | lühike globaalne juhend agendile |
 
-Lisa `"/home/rk/.config/opencode/evolve.md"` faili `~/.config/opencode/opencode.jsonc` -> `instructions` loendisse (olemasolevaid kirjeid säilitades; tee enne varukoopia), seejärel `opencode reload` või taaskäivita OpenCode. Kontrolli logist `~/.local/share/opencode/log/opencode.log` (`loading plugin …/evolve.ts`).
+Lisa `"$HOME/.config/opencode/evolve.md"` (asenda `$HOME` oma kodukataloogiga, nt `"/home/sinu-kasutaja/.config/opencode/evolve.md"`) faili `~/.config/opencode/opencode.jsonc` -> `instructions` loendisse (olemasolevaid kirjeid säilitades; tee enne varukoopia), seejärel `opencode reload` või taaskäivita OpenCode. Kontrolli logist `~/.local/share/opencode/log/opencode.log` (`loading plugin …/evolve.ts`).
 
 > **Enne evolve plugina kasutuselevõttu** paigalda memosse `plugin/memo.ts` ühilduvusparandus (sünteetiliste plokkide `metadata.memo || metadata.evolve` tuvastus), käivitades `~/projektid/memo/install.sh` pärast memo testide läbimist. Ilma selleta võib memo käsitleda evolve plokki kasutajatekstina/pealkirja osana. Täpsemalt `docs/architecture.md` ptk 11.1.
 
@@ -145,7 +145,7 @@ Memo ja Evolve on kaks sõltumatut SQLite hoidlat. Kõik memo-kirjutused (`learn
 ## Hoidla ja seadistus
 
 - Hoidla: `EVOLVE_HOME` või `~/.local/share/evolve` (0700), `evolve.db` (0600, WAL, `flock` alglaadimine).
-- Keskkond: `EVOLVE_BIN` (plugin, vaikimisi `/home/rk/.local/bin/evolve`), `EVOLVE_CONTEXT_BUDGET` (1500, 300–4000), `EVOLVE_REFLECT_MIN_INTERVAL_MS` (plugin auto-reflect rate-limit, 60000), `EVOLVE_DISABLED=1` (kõik plugina hookid no-op), `MEMO_BIN`, `REWIND_BIN`; testides `MEMO_HOME`, `REWIND_HOME`, `EVOLVE_HOME`.
+- Keskkond: `EVOLVE_BIN` (plugin, vaikimisi `$HOME/.local/bin/evolve`; kui seda pole, otsitakse `evolve` PATH-ist), `EVOLVE_CONTEXT_BUDGET` (1500, 300–4000), `EVOLVE_REFLECT_MIN_INTERVAL_MS` (plugin auto-reflect rate-limit, 60000), `EVOLVE_DISABLED=1` (kõik plugina hookid no-op), `MEMO_BIN` (vaikimisi `memo` PATH-ist või `$HOME/.local/bin/memo`), `REWIND_BIN` (vaikimisi `rewind` PATH-ist või `$HOME/.local/bin/rewind`); testides `MEMO_HOME`, `REWIND_HOME`, `EVOLVE_HOME`.
 - Seadistused `settings` tabelis: `learning.enabled` (true), `learning.recurrence_sessions` (2), `learning.recurrence_tasks` (2), `snapshot.interval_seconds` (30), `snapshot.debounce_seconds` (2), `snapshot.min_interval_seconds` (10), `snapshot.keep_per_session` (20), `telemetry.retention_days` (14), `events.retention_days` (365), `sync.retry_backoff_seconds` (`[5, 30, 300]`), `project.disabled` (false), `strategies.min_sample` (8), `strategies.auto_signal_days` (7). Plugin'i ajastite testülekirjutused: `EVOLVE_SNAPSHOT_DEBOUNCE_MS`, `EVOLVE_SNAPSHOT_MIN_INTERVAL_MS`, `EVOLVE_SNAPSHOT_INTERVAL_MS`, `EVOLVE_INGEST_DEBOUNCE_MS`, `EVOLVE_REFLECT_MIN_INTERVAL_MS`.
 - Hoidla skeem (`user_version=5`, etapid 1–5): `identities`, `identity_versions` (profiili hetktõmmised `identity`+`rules`), `projects`, `workstreams`, `sessions`, `session_snapshots` (sh `has_plan`), `decisions`, `feedback`, `lessons`, `lesson_evidence`, `strategies`, `evaluations`, `experiences`, `events`, `telemetry`, `sync_operations`, `project_understanding(_versions)`, `settings`.
 
@@ -153,11 +153,19 @@ Memo ja Evolve on kaks sõltumatut SQLite hoidlat. Kõik memo-kirjutused (`learn
 
 ```bash
 cd ~/projektid/evolve
-/usr/bin/python3 -m unittest discover -s tests -v     # 52 testi (tests/test_evolve.py) + 2 testi (tests/test_web.py) = 54
-bun test ./tests/test_plugin.ts                      # 16 testi (plugin/evolve.ts)
+/usr/bin/python3 -m unittest discover -s tests -v     # 53 testi (tests/test_evolve.py) + 2 testi (tests/test_web.py) = 55 alati
+bun test ./tests/test_plugin.ts                      # 17 testi (plugin/evolve.ts; timeout 30 s bunfig.toml-ist)
 ```
 
-Testid kasutavad ajutist `EVOLVE_HOME`/`MEMO_HOME`/`REWIND_HOME` ja ajutisi git-hoidlaid ega puutu päris andmeid. Regressioon:
+Testid on iseseisvad: ühikutestid kasutavad kohalikke fixture-CLI-sid
+`tests/fixtures/fake_memo.py` ja `tests/fixtures/fake_rewind.py` ning ajutist
+`EVOLVE_HOME`/`MEMO_HOME`/`REWIND_HOME` + ajutisi git-hoidlaid — seega ei ole
+vaja `~/projektid/memo`/`rewind` katalooge ega puudutata päris andmeid.
+`tests/test_integrations.py` sisaldab **2 valikulist integratsioonitesti** päris
+`memo`/`rewind` CLI-de vastu (leitud `EVOLVE_REAL_MEMO_BIN`/`EVOLVE_REAL_REWIND_BIN`,
+PATH-i või `~/.local/bin` kaudu); kui neid ei ole, jäetakse need `skipped`-ina
+vahele (kokku `Ran 57 tests`, `skipped=2`). Testid ei kirjuta siiski päris
+Memo/Rewindi hoidlatesse. Regressioon:
 
 ```bash
 cd ~/projektid/memo && /usr/bin/python3 -m unittest discover -s tests -v && bun test ./tests/test_plugin.ts

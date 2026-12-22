@@ -1,0 +1,4 @@
+[test]
+# Plugin tests spawn the Python CLI several times per test; ignore-machine
+# startup can exceed Bun's 5 s default. Waits inside tests are bounded (10 s).
+timeout = 30000

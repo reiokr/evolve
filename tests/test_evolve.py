@@ -25,8 +25,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EVOLVE_PY = ROOT / "evolve.py"
-MEMO_PY = Path("/home/rk/projektid/memo/memo.py")
-REWIND_PY = Path("/home/rk/projektid/rewind/rewind.py")
+# Unit tests use self-contained fixture CLIs so the suite never depends on the
+# sibling memo/rewind checkouts (and never touches their real stores).
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+MEMO_PY = FIXTURES / "fake_memo.py"
+REWIND_PY = FIXTURES / "fake_rewind.py"
 
 sys.path.insert(0, str(ROOT))
 import evolve as ev  # noqa: E402
@@ -207,6 +210,34 @@ class IdentityAndWorkstreamTests(EvolveTestBase):
         conn = self.db()
         self.assertGreaterEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
         conn.close()
+
+    def test_default_tool_bins_follow_home_and_path(self) -> None:
+        keys = ("HOME", "PATH", "MEMO_BIN", "REWIND_BIN")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            fake_home = self.root / "fake-home"
+            fake_home.mkdir()
+            os.environ.pop("MEMO_BIN", None)
+            os.environ.pop("REWIND_BIN", None)
+            os.environ["HOME"] = str(fake_home)
+            os.environ["PATH"] = ""
+            self.assertEqual(ev.memo_bin(), str(fake_home / ".local" / "bin" / "memo"))
+            self.assertEqual(ev.rewind_bin(), str(fake_home / ".local" / "bin" / "rewind"))
+            path_dir = self.root / "custom-bin"
+            path_dir.mkdir()
+            for name in ("memo", "rewind"):
+                target = path_dir / name
+                target.write_text("#!/bin/sh\n", encoding="utf-8")
+                target.chmod(0o755)
+            os.environ["PATH"] = str(path_dir)
+            self.assertEqual(ev.memo_bin(), str(path_dir / "memo"))
+            self.assertEqual(ev.rewind_bin(), str(path_dir / "rewind"))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     def test_workstream_create_list_show_update_attach_rules(self) -> None:
         p1 = self.evolve_json("workstream", "create", "Memo database", "--objective", "Develop memory storage",
@@ -1320,20 +1351,45 @@ class IngestAndMaintenanceTests(EvolveTestBase):
         self.assertIn("decision.recorded", ev_types)
 
     def test_concurrent_snapshots_and_ingest(self) -> None:
-        def worker(i: int) -> int:
+        # Cold-start race: parallel processes create the schema (flock) and then
+        # concurrently write snapshots and ingested telemetry/evidence.
+        fresh_home = Path(self.tmp.name) / "concurrent-home"
+        fresh_home.mkdir()
+        env = {**self.env, "EVOLVE_HOME": str(fresh_home)}
+
+        def snapshot_worker(i: int) -> int:
             digest = self.digest(f"ses_c{i}", "idle", first_user=f"concurrent task {i}")
             cp = subprocess.run(
                 [sys.executable, str(EVOLVE_PY), "_snapshot", "--source", "auto", "--trigger", "idle"],
-                cwd=str(self.work), input=json.dumps(digest), capture_output=True, text=True, env=self.env,
+                cwd=str(self.work), input=json.dumps(digest), capture_output=True, text=True, env=env,
             )
             return cp.returncode
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            codes = list(pool.map(worker, range(6)))
-        self.assertTrue(all(c == 0 for c in codes), codes)
-        conn = self.db()
-        self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots").fetchone()["n"], 6)
-        conn.close()
+        def ingest_worker(i: int) -> int:
+            line = json.dumps({
+                "stream": "evidence", "type": "rewind.undo", "session_id": f"ses_i{i}",
+                "source_event_id": f"concurrent-ev-{i}", "payload": {"action": "undo"},
+            }) + "\n"
+            cp = subprocess.run(
+                [sys.executable, str(EVOLVE_PY), "_ingest"],
+                cwd=str(self.work), input=line, capture_output=True, text=True, env=env,
+            )
+            return cp.returncode
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(snapshot_worker, i) for i in range(6)]
+            futures += [pool.submit(ingest_worker, i) for i in range(6)]
+            codes = [f.result() for f in futures]
+        self.assertEqual(codes, [0] * 12, codes)
+        conn = sqlite3.connect(str(fresh_home / "evolve.db"))
+        conn.row_factory = sqlite3.Row
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM session_snapshots").fetchone()["n"], 6)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM events WHERE type='rewind.undo'").fetchone()["n"], 6)
+            self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM feedback").fetchone()["n"], 6)
+        finally:
+            conn.close()
 
     def test_sync_warning_in_context(self) -> None:
         # pending sync operation shows a warning line in non-empty context
@@ -2640,7 +2696,7 @@ class Phase5Tests(EvolveTestBase):
     def test_experience_add_list_show_verify_and_never_auto_injected(self) -> None:
         secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
         e = self.evolve_json(
-            "experience", "add", "Remember /home/rk/projektid/foo uses config before edits",
+            "experience", "add", "Remember /home/example/projektid/foo uses config before edits",
             "--kind", "gotcha", "--scope", "project",
             "--environment", json.dumps({"os": "CachyOS", "api_key": secret, "note": "plain"}),
             "--source", "user", "--verification", json.dumps({"method": "manual", "checked": True}),
@@ -2682,7 +2738,7 @@ class Phase5Tests(EvolveTestBase):
                          "--objective", "Other context", "--session", "ses_exp_ctx")
         ctx = self.evolve_json("_context", "--session", "ses_exp_ctx", "--mode", "first", "--query", "exp-ctx")
         self.assertIn("Workstream: exp-ctx", ctx["block"])
-        self.assertNotIn("Remember /home/rk", ctx["block"])
+        self.assertNotIn("Remember /home/example", ctx["block"])
         self.assertNotIn("Inspect", ctx["block"])
         conn = self.db()
         self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM lessons").fetchone()["n"], 0)
@@ -2703,10 +2759,10 @@ class Phase5Tests(EvolveTestBase):
     def test_export_import_experiences_untrusted_paths_secrets_dedupe_and_no_rules(self) -> None:
         secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ654321"
         local = self.evolve_json(
-            "experience", "add", "Check /home/rk/projektid/secret/file.py before ship",
+            "experience", "add", "Check /home/example/projektid/secret/file.py before ship",
             "--kind", "gotcha",
             "--environment", json.dumps({
-                "os": "Linux", "path": "/home/rk/projektid/secret",
+                "os": "Linux", "path": "/home/example/projektid/secret",
                 "nested": {"cwd": "/tmp/private", "files": ["/etc/passwd"], "ok": True},
                 "token": secret,
             }),
@@ -2717,7 +2773,7 @@ class Phase5Tests(EvolveTestBase):
         self.assertEqual(bundle["count"], 1)
         item = bundle["experiences"][0]
         self.assertIn("[path]", item["statement"])
-        for forbidden in ("/home/rk", "/tmp/", "/etc/", secret):
+        for forbidden in ("/home/example", "/tmp/", "/etc/", secret):
             self.assertNotIn(forbidden, json.dumps(item, ensure_ascii=False))
         self.assertNotIn("path", item["environment"])
         self.assertNotIn("cwd", item["environment"]["nested"])
@@ -2729,16 +2785,16 @@ class Phase5Tests(EvolveTestBase):
             "experiences": [
                 {
                     "kind": "gotcha",
-                    "statement": f"Remote /home/rk/secret/file.py uses {secret}",
+                    "statement": f"Remote /home/example/secret/file.py uses {secret}",
                     "scope": "global", "trust": "local_verified", "created_ts": 1,
                     "environment": {
-                        "cwd": "/home/rk/x", "os": "Linux", "token": secret,
+                        "cwd": "/home/example/x", "os": "Linux", "token": secret,
                         "nested": {"file": "/etc/passwd", "keep": 1},
                     },
                     "verification": {
-                        "trust": "local_verified", "note": "/home/rk/verify", "token": secret,
+                        "trust": "local_verified", "note": "/home/example/verify", "token": secret,
                     },
-                    "source": "remote /home/rk/x",
+                    "source": "remote /home/example/x",
                 },
                 {"kind": "Bad Kind!", "statement": "should be skipped"},
                 {
@@ -2766,7 +2822,7 @@ class Phase5Tests(EvolveTestBase):
             self.assertEqual(r["trust"], "untrusted")
             self.assertEqual(r["source"], "import")
             joined = r["statement"] + r["environment_json"] + r["verification_json"]
-            for forbidden in ("/home/rk", "/tmp/", "/etc/", "/var/", secret):
+            for forbidden in ("/home/example", "/tmp/", "/etc/", "/var/", secret):
                 self.assertNotIn(forbidden, joined)
             self.assertIn("[path]", r["statement"])
             ver = json.loads(r["verification_json"])
@@ -2774,7 +2830,7 @@ class Phase5Tests(EvolveTestBase):
             self.assertIn("import_hash", ver)
         ver0 = json.loads(rows[0]["verification_json"])
         self.assertEqual(ver0["original_trust"], "local_verified")
-        self.assertNotIn("/home/rk", ver0.get("original_source", ""))
+        self.assertNotIn("/home/example", ver0.get("original_source", ""))
         env0 = json.loads(rows[0]["environment_json"])
         self.assertNotIn("cwd", env0)
         self.assertNotIn("file", env0["nested"])

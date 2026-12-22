@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -50,15 +50,30 @@ function cli(...args: string[]): string {
 }
 
 function queryAll<T = any>(sql: string, params: any[] = []): T[] {
-  const db = new Database(DB_PATH);
-  try {
-    return db.query(sql).all(...params) as T[];
-  } finally {
-    db.close();
+  let lastErr: any = null;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    let db: Database | null = null;
+    try {
+      db = new Database(DB_PATH);
+      // CLI hooks may be writing concurrently; never fail a read on a transient lock.
+      db.exec("PRAGMA busy_timeout = 10000;");
+      return db.query(sql).all(...params) as T[];
+    } catch (error) {
+      lastErr = error;
+      if (!/locked|busy/i.test(String(error))) throw error;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        /* ignore close errors */
+      }
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
+  throw lastErr;
 }
 
-async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 3000, stepMs = 20): Promise<T> {
+async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 10000, stepMs = 20): Promise<T> {
   const start = Date.now();
   let lastErr: any;
   while (Date.now() - start < timeoutMs) {
@@ -284,6 +299,42 @@ describe("context injection", () => {
     expect(text).not.toContain("Previous session snapshot");
     const sess = queryAll("SELECT workstream_id FROM sessions WHERE id='ses_new3'")[0];
     expect(sess.workstream_id).toBeNull();
+  });
+
+  test("default CLI resolution uses $HOME/.local/bin and falls back to PATH", async () => {
+    const fakeHome = join(TMP, "fake-home");
+    const homeBinDir = join(fakeHome, ".local", "bin");
+    mkdirSync(homeBinDir, { recursive: true });
+    const homeBin = join(homeBinDir, "evolve");
+    const q = (p: string) => `'${p.replace(/'/g, `'\\''`)}'`;
+    const script = `#!/bin/sh\nexec ${q(CLI)} "$@"\n`;
+    writeFileSync(homeBin, script);
+    chmodSync(homeBin, 0o755);
+    const oldHome = process.env.HOME;
+    const oldBin = process.env.EVOLVE_BIN;
+    const oldPath = process.env.PATH;
+    process.env.HOME = fakeHome;
+    delete process.env.EVOLVE_BIN;
+    try {
+      const viaHome = await evolveTool.execute({ action: "get_identity" }, { sessionID: "ses_home_bin" });
+      expect(viaHome.metadata.exitCode).toBe(0);
+      expect(viaHome.content).toContain("Evolve");
+
+      const pathBinDir = join(TMP, "path-bin");
+      mkdirSync(pathBinDir, { recursive: true });
+      const pathBin = join(pathBinDir, "evolve");
+      writeFileSync(pathBin, script);
+      chmodSync(pathBin, 0o755);
+      rmSync(homeBin);
+      process.env.PATH = `${pathBinDir}:/usr/bin:/bin`;
+      const viaPath = await evolveTool.execute({ action: "get_identity" }, { sessionID: "ses_path_bin" });
+      expect(viaPath.metadata.exitCode).toBe(0);
+      expect(viaPath.content).toContain("Evolve");
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+      if (oldBin === undefined) delete process.env.EVOLVE_BIN; else process.env.EVOLVE_BIN = oldBin;
+      if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    }
   });
 
   test("disabled or failing CLI fails open without touching the message", async () => {
@@ -680,7 +731,7 @@ describe("lifecycle (owner registry, periodic snapshots)", () => {
     await mockT.hooks["execute.before"][0]({ sessionID: "ses_periodic", tool: "edit", id: "p1", input: {} });
     const snap = await waitFor(
       () => queryAll("SELECT * FROM session_snapshots WHERE session_id='ses_periodic' AND trigger='periodic'")[0],
-      3000,
+      10000,
       30,
     );
     expect(snap).toBeTruthy();

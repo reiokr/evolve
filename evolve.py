@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import statistics
@@ -100,11 +101,13 @@ def db_path() -> Path:
 
 
 def memo_bin() -> str:
-    return os.environ.get("MEMO_BIN") or "/home/rk/.local/bin/memo"
+    return (os.environ.get("MEMO_BIN") or shutil.which("memo")
+            or str(Path.home() / ".local" / "bin" / "memo"))
 
 
 def rewind_bin() -> str:
-    return os.environ.get("REWIND_BIN") or "/home/rk/.local/bin/rewind"
+    return (os.environ.get("REWIND_BIN") or shutil.which("rewind")
+            or str(Path.home() / ".local" / "bin" / "rewind"))
 
 
 def now_ts() -> float:
