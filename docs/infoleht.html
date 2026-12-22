@@ -502,7 +502,27 @@ evolve experience verify 1 --note &quot;kontrollisin lokaalselt&quot;
 </code></pre>
 <p>Isegi <code>experience verify</code> ei loo õppetundi ega memo eelistust; see märgib
 kogemuse ainult lokaalselt kontrollituks.</p>
-<h3>5.5 Nädalane kiirkontroll</h3>
+<h3>5.6 Kuidas õppetund järgmist sessiooni mõjutab</h3>
+<p>Suletud tsükkel toimib nii:</p>
+<ol>
+<li><strong>Parandus:</strong> kasutaja paranduse kohta salvestab agent <code>record_feedback</code>
+   (või sina <code>evolve feedback add</code>). Automaatne <code>rewind.undo</code> märk sisestab
+   ainult <code>unclassified</code> mustandi ega loo ise õppetundi.</li>
+<li><strong>Kandidaat:</strong> <code>reflect</code> (automaatselt <code>idle</code>/<code>execution</code>/<code>shutdown</code>/<code>deleted</code>
+   korral või käsitsi) teeb kandidaadi, kui muster kordub vähemalt kahes eri
+   ülesandes ja kahes eri sessioonis.</li>
+<li><strong>Kinnitus:</strong> sina kinnitad <code>evolve learn confirm ID</code>-iga (ainult CLI).
+   Lisandub <code>user_confirmation</code> tõend, profiiliversioon ja memo eelistus
+   <code>evolve-&lt;key&gt;</code> outbox'i kaudu.</li>
+<li><strong>Järgmine sessioon:</strong> plugin süstib <code>&lt;evolve-context&gt;</code>-i rea
+   <code>Confirmed lessons: …</code>; Memo plokk näeb sama eelistust. Kinnitamata
+   kandidaate, <code>disputed</code> õppetunde ega <code>untrusted</code> kogemusi ei süstita.</li>
+<li><strong>Mõõtmine:</strong> <code>evolve report --since 7d</code> (või <code>evolve report --json</code> /
+   veebiraport) näitab Collaboration Friction Score'i, <code>friction.by_session</code>
+   skoore ja kinnitatud õppetunde — võrdle tulemust enne ja pärast kinnitust,
+   et näha, kas parandused vähenesid.</li>
+</ol>
+<h3>5.7 Nädalane kiirkontroll</h3>
 <pre><code class="language-bash">evolve status --cwd ~/projektid/memo       # projekt, tööharud, sync, learning
 evolve report --since 7d --cwd ~/projektid/memo   # Friction Score + koond
 evolve profile --cwd ~/projektid/memo      # mida Evolve sinu kohta teab

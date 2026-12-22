@@ -142,6 +142,16 @@ evolve sync [--force] [--check] [--cwd DIR] [--json]
 
 Memo ja Evolve on kaks sõltumatut SQLite hoidlat. Kõik memo-kirjutused (`learn confirm/reject`, `rollback-profile`, `forget --project`) käivad läbi `sync_operations` outbox'i: olekud `pending → applied / failed / reconciled`. `run_sync()` kontrollib enne kirjutamist `memo pref list --json --cwd …` reconciler'iga, kas soovitud olek on memos juba olemas (krahv katkestuse korral → `reconciled` ilma teise kirjutuseta), täidab `memo pref set/remove`, kordab `failed` op'e backoff'iga (`sync.retry_backoff_seconds`, vaikimisi `[5, 30, 300]`) ja on `--force`/korduskutsetel ohutu. `evolve status` ja `<evolve-context>` näitavad ootel/ebaõnnestunud op'e; kasutaja käivitab `evolve sync`. `rollback-profile`-iga tehtud reeglimuudatused ja memos tehtud pref_set/pref_remove opid kajastuvad `lessons.memo_key`/`memo_sync_state` veergudes (ka pärast hilisemat `evolve sync`-i).
 
+### Suletud õppimistsükkel
+
+Ahel on läbi testitud ja toimib ilma käsitsi vaheetappideta seal, kus see ohutu on:
+
+1. **Parandus** — agent salvestab kasutaja paranduse `record_feedback` tööriistaga (või `evolve feedback add`); automaatne `rewind.undo` loob ainult `unclassified` mustandi ega loo ise õppetundi.
+2. **Kandidaat** — `reflect` (automaatselt `idle`/`execution`/`shutdown`/`deleted` korral või käsitsi) loob kandidaadi, kui muster kordub ≥2 eri ülesandes ja ≥2 eri sessioonis.
+3. **Kinnitus** — sina kinnitad CLI-ga `evolve learn confirm ID` (ainult CLI) → `user_confirmation` tõend, profiiliversioon, memo pref `evolve-<key>` outbox'i ja `sync` kaudu.
+4. **Järgmine sessioon** — plugin süstib `<evolve-context>`-i rea `Confirmed lessons: …`; sama eelistus on ka Memos. Kinnitamata kandidaate, `disputed` õppetunde ega `untrusted` kogemusi ei süstita.
+5. **Mõõtmine** — `evolve report` / `evolve web` annab Collaboration Friction Score'i, `friction.by_session` skoorid ja kinnitatud õppetunnid; enne/pärast kinnitust võrdlus näitab, kas parandused vähenesid. Täieliku ahela katab plugin-test „closed learning loop: correction -> reflection -> confirm -> next-session context -> report“.
+
 ## Hoidla ja seadistus
 
 - Hoidla: `EVOLVE_HOME` või `~/.local/share/evolve` (0700), `evolve.db` (0600, WAL, `flock` alglaadimine).
@@ -154,7 +164,7 @@ Memo ja Evolve on kaks sõltumatut SQLite hoidlat. Kõik memo-kirjutused (`learn
 ```bash
 cd ~/projektid/evolve
 /usr/bin/python3 -m unittest discover -s tests -v     # 53 testi (tests/test_evolve.py) + 2 testi (tests/test_web.py) = 55 alati
-bun test ./tests/test_plugin.ts                      # 17 testi (plugin/evolve.ts; timeout 30 s bunfig.toml-ist)
+bun test ./tests/test_plugin.ts                      # 18 testi (plugin/evolve.ts; timeout 30 s bunfig.toml-ist)
 ```
 
 Testid on iseseisvad: ühikutestid kasutavad kohalikke fixture-CLI-sid

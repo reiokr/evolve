@@ -294,7 +294,28 @@ evolve experience verify 1 --note "kontrollisin lokaalselt"
 Isegi `experience verify` ei loo õppetundi ega memo eelistust; see märgib
 kogemuse ainult lokaalselt kontrollituks.
 
-### 5.5 Nädalane kiirkontroll
+### 5.6 Kuidas õppetund järgmist sessiooni mõjutab
+
+Suletud tsükkel toimib nii:
+
+1. **Parandus:** kasutaja paranduse kohta salvestab agent `record_feedback`
+   (või sina `evolve feedback add`). Automaatne `rewind.undo` märk sisestab
+   ainult `unclassified` mustandi ega loo ise õppetundi.
+2. **Kandidaat:** `reflect` (automaatselt `idle`/`execution`/`shutdown`/`deleted`
+   korral või käsitsi) teeb kandidaadi, kui muster kordub vähemalt kahes eri
+   ülesandes ja kahes eri sessioonis.
+3. **Kinnitus:** sina kinnitad `evolve learn confirm ID`-iga (ainult CLI).
+   Lisandub `user_confirmation` tõend, profiiliversioon ja memo eelistus
+   `evolve-<key>` outbox'i kaudu.
+4. **Järgmine sessioon:** plugin süstib `<evolve-context>`-i rea
+   `Confirmed lessons: …`; Memo plokk näeb sama eelistust. Kinnitamata
+   kandidaate, `disputed` õppetunde ega `untrusted` kogemusi ei süstita.
+5. **Mõõtmine:** `evolve report --since 7d` (või `evolve report --json` /
+   veebiraport) näitab Collaboration Friction Score'i, `friction.by_session`
+   skoore ja kinnitatud õppetunde — võrdle tulemust enne ja pärast kinnitust,
+   et näha, kas parandused vähenesid.
+
+### 5.7 Nädalane kiirkontroll
 
 ```bash
 evolve status --cwd ~/projektid/memo       # projekt, tööharud, sync, learning

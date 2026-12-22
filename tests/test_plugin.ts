@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -21,9 +21,21 @@ writeFileSync(join(WORK, "a.txt"), "hello\n");
 execFileSync("git", ["add", "a.txt"], { cwd: WORK });
 execFileSync("git", ["commit", "-qm", "init"], { cwd: WORK });
 
+const FIXTURE_BIN = join(TMP, "fixture-bin");
+mkdirSync(FIXTURE_BIN, { recursive: true });
+function fixtureCli(name: string, script: string): string {
+  const path = join(FIXTURE_BIN, name);
+  writeFileSync(path, `#!/bin/sh\nexec python3 '${script.replace(/'/g, `'\\''`)}' "$@"\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
 process.env.EVOLVE_HOME = join(STORE, "evolve");
 process.env.MEMO_HOME = join(STORE, "memo");
 process.env.REWIND_HOME = join(STORE, "rewind");
+// Self-contained fixture CLIs: plugin tests never depend on sibling memo/rewind checkouts.
+process.env.MEMO_BIN = fixtureCli("memo", join(ROOT, "tests", "fixtures", "fake_memo.py"));
+process.env.REWIND_BIN = fixtureCli("rewind", join(ROOT, "tests", "fixtures", "fake_rewind.py"));
 process.env.EVOLVE_BIN = CLI;
 process.env.EVOLVE_SNAPSHOT_DEBOUNCE_MS = "15";
 process.env.EVOLVE_SNAPSHOT_MIN_INTERVAL_MS = "0";
@@ -563,6 +575,85 @@ describe("feedback and automatic reflection", () => {
     } finally {
       if (oldMin === undefined) delete process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS;
       else process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS = oldMin;
+    }
+  });
+
+  test("closed learning loop: correction -> reflection -> confirm -> next-session context -> report", async () => {
+    const oldMin = process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS;
+    const oldBudget = process.env.EVOLVE_CONTEXT_BUDGET;
+    process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS = "0";
+    process.env.EVOLVE_CONTEXT_BUDGET = "4000";
+    try {
+      // 1-2) Two distinct tasks/sessions: the agent records the user's correction via the tool.
+      const fb1 = await evolveTool.execute({
+        action: "record_feedback", category: "planning", signal: "negative",
+        reason: "plan-before-edit-loop", summary: "Agent edited files before making a plan",
+        task_id: "loop-task-1",
+      }, { sessionID: "ses_loop_a" });
+      expect(fb1.metadata.exitCode).toBe(0);
+      const fb2 = await evolveTool.execute({
+        action: "record_feedback", category: "planning", signal: "negative",
+        reason: "plan-before-edit-loop", summary: "Agent edited files before making a plan",
+        task_id: "loop-task-2",
+      }, { sessionID: "ses_loop_b" });
+      expect(fb2.metadata.exitCode).toBe(0);
+
+      // 3-4) session.idle triggers automatic reflection -> lesson candidate (still not a rule).
+      mock.pushEvent({ type: "session.idle", data: { sessionID: "ses_loop_b" } });
+      const candidate = await waitFor(() => queryAll(
+        "SELECT * FROM lessons WHERE key='planning.plan-before-edit-loop' AND status='candidate'",
+      )[0]);
+      expect(candidate.supporting_evidence).toBe(2);
+      expect(queryAll(
+        "SELECT id FROM sync_operations WHERE payload_json LIKE '%plan-before-edit-loop%'",
+      ).length).toBe(0);
+
+      // 5) The user confirms the candidate from the CLI (CLI-only high-risk action) -> memo pref sync.
+      const confirmed = cliJson("learn", "confirm", String(candidate.id),
+        "--statement", "Plan before editing files");
+      expect(confirmed.ok).toBe(true);
+      expect(confirmed.lesson.status).toBe("confirmed");
+      expect(confirmed.lesson.memo_sync_state).toBe("applied");
+      const fakePrefs = JSON.parse(readFileSync(
+        join(process.env.MEMO_HOME!, "fake_memo_state.json"), "utf8",
+      ));
+      expect(fakePrefs.some((p: any) =>
+        p.key === "evolve-planning.plan-before-edit-loop"
+        && p.body === "Plan before editing files" && !p.archived)).toBe(true);
+
+      // 6) The next session in the project receives the confirmed lesson in <evolve-context>.
+      const nextMsg = userMsg("m_loop_next", "continue the next task carefully");
+      const nextEvent = { sessionID: "ses_loop_next", messages: [nextMsg] };
+      await runContext(nextEvent);
+      expect(nextMsg.content.length).toBe(2);
+      const injected = (nextMsg.content[0] as any).text;
+      expect(injected).toContain("Confirmed lessons: Plan before editing files");
+      expect(queryAll(
+        "SELECT id FROM telemetry WHERE type='context.injected' AND session_id='ses_loop_next'",
+      ).length).toBe(1);
+
+      // 7) The friction report measures the higher pre-confirmation sessions vs the clean new session.
+      const report = cliJson("report", "--since", "all");
+      expect(report.counts.lessons_confirmed).toBeGreaterThanOrEqual(1);
+      const scores = Object.fromEntries(
+        report.friction.by_session.map((s: any) => [s.session_id, s.score]),
+      );
+      expect(scores.ses_loop_a).toBeGreaterThan(0);
+      expect(scores.ses_loop_b).toBeGreaterThan(0);
+      expect(scores.ses_loop_next).toBe(0);
+
+      // Audit trail of the loop is recorded as long-lived events.
+      const eventTypes = queryAll(
+        "SELECT type FROM events WHERE type IN ('feedback.recorded','lesson.candidate_created','lesson.confirmed')",
+      ).map((r: any) => r.type);
+      expect(eventTypes).toContain("feedback.recorded");
+      expect(eventTypes).toContain("lesson.candidate_created");
+      expect(eventTypes).toContain("lesson.confirmed");
+    } finally {
+      if (oldMin === undefined) delete process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS;
+      else process.env.EVOLVE_REFLECT_MIN_INTERVAL_MS = oldMin;
+      if (oldBudget === undefined) delete process.env.EVOLVE_CONTEXT_BUDGET;
+      else process.env.EVOLVE_CONTEXT_BUDGET = oldBudget;
     }
   });
 });
