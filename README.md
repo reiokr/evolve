@@ -13,6 +13,8 @@ Evolve suhtleb Memo ja Rewindiga ainult nende CLI-de (`--json`) kaudu ning hoiab
 
 **Kasutajale:** lühike juhend ja näidissessioon on [`docs/infoleht.md`](docs/infoleht.md) (trükivalmis: [HTML](docs/infoleht.html), [PDF](docs/infoleht.pdf)).
 
+**Veebisait:** [`docs/index.html`](docs/index.html) — tutvustus, funktsioonid ja paigaldus. Kogu sait on staatiline ja sõltuvusteta; GitHub Pages saab avaldada otse `docs/` kaustast.
+
 ## Paigaldus
 
 ```bash

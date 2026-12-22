@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="et">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evolve — sessioon lõpeb, töö jätkub</title>
+<meta name="description" content="Evolve on kohalik järjepidevuskiht OpenCode 2 agendile: tööharud, sessiooni snapshotid, otsused ja usaldus üle sessioonide — ilma pilve ja väliste sõltuvusteta.">
+<meta name="theme-color" content="#e8eef1">
+<meta property="og:title" content="Evolve — sessioon lõpeb, töö jätkub">
+<meta property="og:description" content="Kohalik koostööjärjepidevuse kiht OpenCode 2 agendile. Tööharud, snapshotid, otsused ja usaldus — sinu masinas.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230e1c24'/%3E%3Cpath d='M7 22c4-1 5-6 9-6s5 4 9 2' fill='none' stroke='%23e8eef1' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='7' cy='22' r='2.4' fill='%23ff8450'/%3E%3Ccircle cx='25' cy='18' r='2.4' fill='%23e8eef1'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/fonts.css">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+<a class="skip-link" href="#sisu">Liigu sisu juurde</a>
+
+<header class="site-head" id="top">
+  <div class="wrap head-in">
+    <a class="brand" href="#top" aria-label="Evolve — avaleht">
+      <svg class="brand-mark" viewBox="0 0 32 24" width="32" height="24" aria-hidden="true">
+        <path d="M3 18c5-1 6-11 12-11s6 8 12 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="3" cy="18" r="2.5" fill="currentColor"/>
+        <circle cx="15" cy="7" r="2.5" fill="#b8431b"/>
+        <circle cx="27" cy="12" r="2.5" fill="currentColor"/>
+      </svg>
+      <span class="brand-word">evolve</span>
+    </a>
+
+    <nav class="site-nav" id="site-nav" aria-label="Põhinavigatsioon">
+      <a href="#funktsioonid">Funktsioonid</a>
+      <a href="#kuidas">Kuidas töötab</a>
+      <a href="#privaatsus">Privaatsus</a>
+      <a href="#paigalda">Paigalda</a>
+      <a href="#dokumentatsioon">Dokumentatsioon</a>
+      <a class="nav-gh" href="https://github.com/reiokr/evolve" rel="noopener">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+
+    <a class="gh" href="https://github.com/reiokr/evolve" rel="noopener">
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
+
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">
+      <span class="nav-toggle-label">Menüü</span>
+      <span class="nav-toggle-bars" aria-hidden="true"><span></span><span></span></span>
+    </button>
+  </div>
+</header>
+
+<main id="sisu">
+
+ <!-- Hero -->
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow">Kohalik järjepidevuskiht OpenCode 2 agendile</p>
+        <h1 id="hero-title">Sessioon lõpeb.<br><span class="hl">Töö jätkub.<svg class="scribble" viewBox="0 0 320 14" preserveAspectRatio="none" aria-hidden="true"><path d="M3 9.5C64 4.5 139 3.5 205 6.2c44 1.8 78 3.6 112 1.3" fill="none" stroke="currentColor" stroke-width="4.4" stroke-linecap="round" pathLength="1"/></svg></span></h1>
+        <p class="lead">Evolve hoiab agendi tööharud, otsused ja usalduse alles üle sessioonide&nbsp;— kõik sinu masinas, ilma pilve ja väliste sõltuvusteta.</p>
+        <div class="actions">
+          <a class="btn" href="#paigalda">Paigalda Evolve <span class="btn-arrow" aria-hidden="true">→</span></a>
+          <a class="textlink" href="infoleht.html">Kasutusjuhend <span aria-hidden="true">↗</span></a>
+        </div>
+        <ul class="hero-facts" aria-label="Põhiomadused">
+          <li>Python stdlib</li>
+          <li>SQLite WAL</li>
+          <li>0 võrguühendust</li>
+        </ul>
+      </div>
+
+      <figure class="specimen reveal" aria-label="Näide kontekstiplokist, mille Evolve sessiooni alguses süstib">
+        <div class="specimen-bar">
+          <span class="specimen-id">
+            <svg viewBox="0 0 20 12" width="20" height="12" aria-hidden="true"><path d="M2 9c3-1 4-6 8-6s4 4 8 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="2" cy="9" r="1.7" fill="currentColor"/><circle cx="10" cy="3" r="1.7" fill="#ff8450"/><circle cx="18" cy="5" r="1.7" fill="currentColor"/></svg>
+            <code>evolve-context</code>
+          </span>
+          <span class="specimen-kicker">näidis · sessiooni algus</span>
+        </div>
+        <div class="specimen-body">
+          <p class="ctx-tag">&lt;evolve-context&gt;</p>
+          <dl class="kv">
+            <div><dt>Identity</dt><dd>Evolve v1 (reio-primary)</dd></div>
+            <div><dt>Project</dt><dd>evolve</dd></div>
+            <div><dt>Workstream</dt><dd>evolve-website — Evolve veebisait</dd></div>
+            <div><dt>Objective</dt><dd>Luua evolve pluginale avalik veebisait</dd></div>
+            <div><dt>Next</dt><dd>kujunda avaleht ja kinnita disain</dd></div>
+            <div><dt>Decisions</dt><dd>#3 · Staatiline, sõltuvusteta sait</dd></div>
+            <div class="kv-trust"><dt>Trust</dt><dd><span class="trust trust-high">high</span> — git verified</dd></div>
+          </dl>
+          <p class="ctx-tag">&lt;/evolve-context&gt;</p>
+        </div>
+        <div class="specimen-foot">
+          <span class="meter-label">eelarve <strong>1 500</strong> märki</span>
+          <span class="meter" aria-hidden="true"><span></span></span>
+          <span class="meter-num">294 / 1 500</span>
+        </div>
+        <figcaption>Kontekst süstitakse enne esimest mudelivastust. Uues projektis on tühi plokk ootuspärane.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- Coexistence with Memo & Rewind -->
+  <section class="section layers" aria-labelledby="kihid-title">
+    <div class="wrap split">
+      <div class="sec-head reveal">
+        <p class="kicker">Kooslus</p>
+        <h2 id="kihid-title">Kolm kihti, <em>üks töövoog.</em></h2>
+        <p class="lede">Evolve ei asenda mälu ega tagasipööramist. Ta seob need üheks järjepidevaks töölooks&nbsp;— ja jätab iga kihi oma vastutuse juurde.</p>
+      </div>
+      <div class="layer-stack reveal">
+        <div class="layer">
+          <span class="layer-name">Memo</span>
+          <p class="layer-role"><strong>Mälu ja püsivad eelistused.</strong> Mida agent sinust ja sinu otsustest teab.</p>
+          <code class="layer-cli">memo pref</code>
+        </div>
+        <div class="layer">
+          <span class="layer-name">Rewind</span>
+          <p class="layer-role"><strong>Failide varasemad seisud.</strong> Iga snapshot teab, millisest punktist saab tagasi minna.</p>
+          <code class="layer-cli">rewind undo</code>
+        </div>
+        <div class="layer layer-evolve">
+          <span class="layer-name">Evolve</span>
+          <p class="layer-role"><strong>Tööharud, otsused ja usaldus.</strong> Kus töö pooleli jäi ja kui usaldusväärne see seis praegu on.</p>
+          <code class="layer-cli">evolve resume</code>
+        </div>
+      </div>
+    </div>
+    <div class="wrap">
+      <p class="boundary-note reveal"><span class="boundary-tag">Piir</span> Evolve suhtleb Memo ja Rewindiga ainult nende CLI-de kaudu (<code>--json</code>). Memosse kirjutab ta ainult idempotentse outbox'i ja reconciler'i kaudu.</p>
+    </div>
+  </section>
+
+  <!-- Features -->
+  <section class="section features" id="funktsioonid" aria-labelledby="funktsioonid-title">
+    <div class="wrap split split-top">
+      <div class="sec-head sec-sticky reveal">
+        <p class="kicker">Mida Evolve meeles peab</p>
+        <h2 id="funktsioonid-title">Järjepidevus, mis <em>ei sõltu mälust.</em></h2>
+        <p class="lede">Iga sessioon jätab maha jälje, millest järgmine saab aru. Ei pea meeles pidama, kus pooleli jäid — ja agent ei pea oletama.</p>
+      </div>
+      <div class="feature-list">
+        <article class="feature reveal">
+          <p class="feature-tag">workstream</p>
+          <div class="feature-body">
+            <h3>Tööharud</h3>
+            <p>Iga pikaajaline eesmärk saab oma tööharu. Uus sessioon jätkab õigest harust — mitte juhuslikust viimasest snapshot'ist.</p>
+          </div>
+        </article>
+        <article class="feature reveal">
+          <p class="feature-tag">snapshot</p>
+          <div class="feature-body">
+            <h3>Snapshot ja usaldus</h3>
+            <p>Objektiiv, tehtu, pooleliolev, next_action, git-puu ja rewindi checkpoint. <code>Trust: high | medium | low</code> ütleb ausalt, kas seis on endiselt see, mida arvad.</p>
+          </div>
+        </article>
+        <article class="feature reveal">
+          <p class="feature-tag">decide</p>
+          <div class="feature-body">
+            <h3>Otsused põhjendustega</h3>
+            <p>Valikud, põhjused ja alternatiivid jäävad kirja. Järgmine sessioon ei paku sulle uuesti seda, mille oled juba otsustanud.</p>
+          </div>
+        </article>
+        <article class="feature reveal">
+          <p class="feature-tag">learn confirm</p>
+          <div class="feature-body">
+            <h3>Õppetunnid sinu kinnitusel</h3>
+            <p>Korduv tagasiside tekitab ettepaneku. Reegel sünnib alles <code>evolve learn confirm</code> peale — ja seda saab tagasi pöörata.</p>
+          </div>
+        </article>
+        <article class="feature reveal">
+          <p class="feature-tag">strategies</p>
+          <div class="feature-body">
+            <h3>Tingimuslikud strateegiad</h3>
+            <p>Versioonitud vihjed sobivale ülesandeklassile, opt-in A/B eksperiment ja tulemused kontekstigruppide kaupa. Valim liiga väike? Raport ütleb seda.</p>
+          </div>
+        </article>
+        <article class="feature reveal">
+          <p class="feature-tag">experience</p>
+          <div class="feature-body">
+            <h3>Kogemuste võrk</h3>
+            <p>Kogemuse eksport eemaldab salatid ja failiteed. Import on alati <code>untrusted</code> ega muutu kunagi automaatselt reegliks.</p>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Process -->
+  <section class="section process" id="kuidas" aria-labelledby="kuidas-title">
+    <div class="wrap process-grid">
+      <div class="sec-head sec-sticky reveal">
+        <p class="kicker">Kuidas see käib</p>
+        <h2 id="kuidas-title">Üks lõim <em>üle sessioonide.</em></h2>
+        <p class="lede">Evolve ei jää ühe sessiooni sisse. Ta hoolitseb selle eest, mis toimub sessioonide vahel. Neli hetke, kus ta kohal on:</p>
+        <dl class="process-facts">
+          <div><dt>konteksti eelarve</dt><dd>1 500 märki</dd></div>
+          <div><dt>snapshot'i debounce</dt><dd>2 s · min 10 s</dd></div>
+          <div><dt>hoidla</dt><dd>kohalik SQLite</dd></div>
+        </dl>
+      </div>
+
+      <ol class="steps">
+        <li class="step reveal">
+          <p class="step-tag">mode=first</p>
+          <h3>Sessioon algab</h3>
+          <p>Plugin süstib <code>&lt;evolve-context&gt;</code> ploki esimesel päringul: tööharu resume või kandidaadid, aktiivsed otsused ja <code>Trust</code> hinnang.</p>
+          <code class="step-code">evolve _context --mode first</code>
+        </li>
+        <li class="step reveal">
+          <p class="step-tag">snapshot</p>
+          <h3>Töö käib</h3>
+          <p>Agent salvestab otsuseid ja sessiooni seisu. Snapshotid sünnivad automaatselt või käsitsi — ja jäetakse vahele, kui sisu ei muutunud.</p>
+          <code class="step-code">evolve decide … &nbsp;·&nbsp; evolve snapshot</code>
+        </li>
+        <li class="step reveal">
+          <p class="step-tag">compaction</p>
+          <h3>Kompaktsioon</h3>
+          <p>Enne ajaloo kokkupakkimist lisatakse tööseis, et oluline ei kaoks. Pärast compaction'it süstitakse see kohe uuesti.</p>
+          <code class="step-code">session.compaction.ended</code>
+        </li>
+        <li class="step reveal">
+          <p class="step-tag">resume</p>
+          <h3>Järgmine kord</h3>
+          <p>Uus sessioon samas projektis saab tööharu seisu ja ausa usaldushinnangu. Ajalugu ei pea ümber jutustama.</p>
+          <code class="step-code">evolve resume --workstream …</code>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <!-- Local-first / privacy band -->
+  <section class="band" id="privaatsus" aria-labelledby="privaatsus-title">
+    <div class="wrap band-grid">
+      <div class="band-copy reveal">
+        <p class="kicker kicker-light">Privaatsus</p>
+        <h2 id="privaatsus-title">Kõik jääb <em>sinu masinasse.</em></h2>
+        <p class="db-path"><span>hoidla</span><code>~/.local/share/evolve/evolve.db</code></p>
+        <p class="band-lede">Evolve on ehitatud nii, et sinu töö ei lahku arvutist. Ei kontosid, ei pilve, ei vaikimisi saadetavat telemeetriat.</p>
+      </div>
+      <ul class="guarantees">
+        <li class="reveal">
+          <span class="g-key">andmed</span>
+          <div>
+            <h3>Üks kohalik SQLite fail</h3>
+            <p>Õigused 0700/0600 ja WAL-režiim. Varundus on lihtsalt <code>evolve export &gt; varundus.jsonl</code>.</p>
+          </div>
+        </li>
+        <li class="reveal">
+          <span class="g-key">võrk</span>
+          <div>
+            <h3>Sõltuvusteta ja võrguühendusteta</h3>
+            <p>Pythoni standardteek ja õhuke OpenCode 2 plugin. Ei väliseid teenuseid ega laaditavaid ressursse.</p>
+          </div>
+        </li>
+        <li class="reveal">
+          <span class="g-key">reeglid</span>
+          <div>
+            <h3>Reegel sünnib ainult sinu kinnitusel</h3>
+            <p>Agent võib koguda tagasisidet ja teha ettepaneku, aga õppetund kinnitatakse, lükatakse tagasi või pööratakse tagasi ainult CLI-ga.</p>
+          </div>
+        </li>
+        <li class="reveal">
+          <span class="g-key">unustamine</span>
+          <div>
+            <h3>Midagi saab alati unustada</h3>
+            <p><code>evolve forget</code> kustutab sessiooni, sündmuse, projekti või kõik. Salatite filter käib enne, kui midagi salvestub.</p>
+          </div>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- Install -->
+  <section class="section install" id="paigalda" aria-labelledby="paigalda-title">
+    <div class="wrap install-grid">
+      <div class="install-copy">
+        <div class="sec-head reveal">
+          <p class="kicker">Paigaldus</p>
+          <h2 id="paigalda-title">Kolm sammu, <em>siis oled kohal.</em></h2>
+          <p class="lede">Paigaldus on skript ja üks kirje OpenCode'i seadetesse. Kõik vajalik on juba sinu masinas olemas.</p>
+        </div>
+        <ol class="install-steps">
+          <li class="reveal">
+            <h3>Klooni ja käivita paigaldaja</h3>
+            <p>Skript seob <code>evolve</code> käsurea, kopeerib plugina OpenCode'i ja paigaldab agendi püsiõpetuse.</p>
+          </li>
+          <li class="reveal">
+            <h3>Lisa õpetus seadetesse</h3>
+            <p>Lisa <code>evolve.md</code> tee <code>~/.config/opencode/opencode.jsonc</code> → <code>instructions</code> loendisse ja lae OpenCode uuesti (<code>opencode reload</code>). Paigaldaja tuletab selle meelde.</p>
+          </li>
+          <li class="reveal">
+            <h3>Kontrolli ja kasuta</h3>
+            <p><code>evolve status</code> näitab hoidla ja projekti seisu. Lokaalne ülevaade avaneb käsuga <code>evolve web</code> aadressil <code>127.0.0.1:8791</code>.</p>
+          </li>
+        </ol>
+        <p class="install-note reveal"><strong>Kasutad Memo't?</strong> Enne Evolve kasutuselevõttu paigalda uusim memo (<code>~/projektid/memo/install.sh</code>): selles on sünteetiliste plokkide ühilduvusparandus.</p>
+      </div>
+
+      <div class="terminal reveal" aria-label="Paigalduskäsud">
+        <div class="terminal-bar">
+          <span class="terminal-title">
+            <svg viewBox="0 0 20 12" width="18" height="11" aria-hidden="true"><path d="M2 9c3-1 4-6 8-6s4 4 8 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="2" cy="9" r="1.7" fill="currentColor"/><circle cx="10" cy="3" r="1.7" fill="#ff8450"/><circle cx="18" cy="5" r="1.7" fill="currentColor"/></svg>
+            bash
+          </span>
+          <span class="copy-state" aria-live="polite"></span>
+        </div>
+
+        <div class="term-block">
+          <p class="term-label"><span>01</span> paigalda</p>
+          <pre><code>git clone https://github.com/reiokr/evolve.git
+cd evolve &amp;&amp; ./install.sh</code></pre>
+          <button class="copy" type="button" aria-label="Kopeeri paigalduskäsud">Kopeeri</button>
+        </div>
+
+        <div class="term-block">
+          <p class="term-label"><span>02</span> kontrolli</p>
+          <pre><code>evolve status
+evolve web --no-open</code></pre>
+          <button class="copy" type="button" aria-label="Kopeeri kontrollkäsud">Kopeeri</button>
+        </div>
+
+        <div class="term-block">
+          <p class="term-label"><span>03</span> testi</p>
+          <pre><code>/usr/bin/python3 -m unittest discover -s tests -v
+bun test ./tests/test_plugin.ts</code></pre>
+          <button class="copy" type="button" aria-label="Kopeeri testikäsud">Kopeeri</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Docs -->
+  <section class="section docs" id="dokumentatsioon" aria-labelledby="dokumentatsioon-title">
+    <div class="wrap">
+      <div class="sec-head docs-head reveal">
+        <p class="kicker">Edasi lugemiseks</p>
+        <h2 id="dokumentatsioon-title">Dokumentatsioon <em>ja lähtekood.</em></h2>
+      </div>
+      <ul class="doc-links">
+        <li class="reveal">
+          <a href="infoleht.html">
+            <span class="doc-kind">juhend</span>
+            <span class="doc-title">Kasutaja infoleht <small>HTML</small></span>
+            <span class="doc-arrow" aria-hidden="true">→</span>
+          </a>
+        </li>
+        <li class="reveal">
+          <a href="infoleht.pdf">
+            <span class="doc-kind">juhend</span>
+            <span class="doc-title">Kasutaja infoleht <small>PDF</small></span>
+            <span class="doc-arrow" aria-hidden="true">→</span>
+          </a>
+        </li>
+        <li class="reveal">
+          <a href="https://github.com/reiokr/evolve/blob/main/README.md" rel="noopener">
+            <span class="doc-kind">readme</span>
+            <span class="doc-title">Paigaldus ja kõik CLI-käsud</span>
+            <span class="doc-arrow" aria-hidden="true">→</span>
+          </a>
+        </li>
+        <li class="reveal">
+          <a href="https://github.com/reiokr/evolve/blob/main/docs/architecture.md" rel="noopener">
+            <span class="doc-kind">spetsifikatsioon</span>
+            <span class="doc-title">Arhitektuur ja otsused <small>0.7</small></span>
+            <span class="doc-arrow" aria-hidden="true">→</span>
+          </a>
+        </li>
+        <li class="reveal">
+          <a href="https://github.com/reiokr/evolve/blob/main/docs/eval.md" rel="noopener">
+            <span class="doc-kind">hindamine</span>
+            <span class="doc-title">Hindamise juhend ja tulemused</span>
+            <span class="doc-arrow" aria-hidden="true">→</span>
+          </a>
+        </li>
+        <li class="reveal">
+          <a href="https://github.com/reiokr/evolve/blob/main/evolve.md" rel="noopener">
+            <span class="doc-kind">agent</span>
+            <span class="doc-title">Püsiõpetus agendile</span>
+            <span class="doc-arrow" aria-hidden="true">→</span>
+          </a>
+        </li>
+        <li class="reveal">
+          <a href="https://github.com/reiokr/evolve" rel="noopener">
+            <span class="doc-kind">git</span>
+            <span class="doc-title">Lähtekood GitHubis</span>
+            <span class="doc-arrow" aria-hidden="true">→</span>
+          </a>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-foot">
+  <div class="wrap foot-in">
+    <div class="foot-brand">
+      <svg viewBox="0 0 32 24" width="28" height="21" aria-hidden="true">
+        <path d="M3 18c5-1 6-11 12-11s6 8 12 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="3" cy="18" r="2.5" fill="currentColor"/>
+        <circle cx="15" cy="7" r="2.5" fill="#e0672f"/>
+        <circle cx="27" cy="12" r="2.5" fill="currentColor"/>
+      </svg>
+      <span>evolve</span>
+    </div>
+    <p class="foot-note">Kohalik koostööjärjepidevuse kiht OpenCode 2 agendile.</p>
+    <p class="foot-meta">skeem v5 · etapid 1–5 · 50 + 16 testi</p>
+  </div>
+</footer>
+
+<script src="assets/site.js" defer></script>
+</body>
+</html>
