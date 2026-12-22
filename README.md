@@ -11,7 +11,7 @@ Kohalik, sõltuvusteta (Python stdlib + õhuke OpenCode 2 V2 plugin) järjepidev
 
 Evolve suhtleb Memo ja Rewindiga ainult nende CLI-de (`--json`) kaudu ning hoiab oma SQLite hoidlat `~/.local/share/evolve/evolve.db` (0700/0600, WAL). Täpne spetsifikatsioon: [`docs/architecture.md`](docs/architecture.md).
 
-**Kasutajale:** lühike ühe pilguga juhend on [`docs/infoleht.md`](docs/infoleht.md) (trükivalmis: [HTML](docs/infoleht.html), [PDF](docs/infoleht.pdf)).
+**Kasutajale:** lühike juhend ja näidissessioon on [`docs/infoleht.md`](docs/infoleht.md) (trükivalmis: [HTML](docs/infoleht.html), [PDF](docs/infoleht.pdf)).
 
 ## Paigaldus
 

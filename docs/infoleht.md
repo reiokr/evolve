@@ -171,7 +171,142 @@ Automaatsed mustandid on `unclassified` ega loo kunagi kandidaati.
 
 ---
 
-## 5. Sagedased olukorrad ja kiire tõrkeotsing
+## 5. Näidis: kuidas Evolve'i kasutada („memo-database“)
+
+Näidis kasutab projekti `~/projektid/memo`. Ava sessioon **selle projekti
+kataloogis** (mitte üldises `~/projektid`-s), et tööharud ja snapshots oleksid
+selle projekti omad. Kõik alltoodud CLI-käsud võib lisada `--json`-iga.
+
+### 5.1 Sessiooni algus — loo tööharu
+
+Ütle agendile:
+
+> „Alusta Evolve'is tööharu `memo-database`, eesmärk on arendada memo
+> mäluhoidlat. Seo see praeguse sessiooniga ja näita mulle resume'i.“
+
+Agent kutsub `start_workstream` (või `attach_workstream`, kui tööharu on juba
+olemas). Seejärel näed terminalis või vestluses:
+
+```bash
+evolve workstream list --cwd ~/projektid/memo
+evolve resume --cwd ~/projektid/memo
+# või vestluses: /evolve
+```
+
+Tulemus: `Workstream: memo-database — …`, `Objective: …` ja trust/rewind read
+(esialgu võib trust olla `medium`, kuni git-andmed ja snapshot on olemas).
+Ilma `agent`-i tööriistata saab sama teha CLI-ga:
+
+```bash
+evolve workstream create memo-database --key memo-database \
+  --objective "Memo mäluhoidla arendus" --cwd ~/projektid/memo
+```
+
+### 5.2 Töö käigus — otsus ja sessiooni seis
+
+Kui teed arhitektuurivaliku, ütle agendile:
+
+> „Märgi Evolve'is otsus: kasutame otsinguks SQLite FTS5-d. Põhjused: lokaalne
+> ja stdlib-sõltuvusteta, piisav meie mahule. Alternatiiv: eraldi
+> otsingumootor.“
+
+Agent kutsub `record_decision`; sama teeb CLI:
+
+```bash
+evolve decide "Kasutame otsinguks SQLite FTS5-d" \
+  --reason "Lokaalne ja stdlib-sõltuvusteta" --reason "Piisav meie mahule" \
+  --alt "Eraldi otsingumootor" --cwd ~/projektid/memo
+```
+
+Tooli/agendi kaudu antakse `--session` automaatselt. Seejärel palu:
+
+> „Uuenda sessiooni seisu: completed FTS5 skeem, pending otsingutestid,
+> next_action kirjuta otsingutestid.“
+
+Agent kutsub `update_session_state`; automaatne (või `evolve snapshot`)
+snapshot salvestub. Järgmises sessioonis samas projektis süstitakse
+`<evolve-context>` automaatselt: tööharu resume, otsus ja `Trust` hinnang.
+Praegu saab kontrollida:
+
+```bash
+evolve status --cwd ~/projektid/memo
+evolve resume --cwd ~/projektid/memo
+evolve decisions --cwd ~/projektid/memo
+```
+
+### 5.3 Parandusest saab õppetund (ainult sinu kinnitusel)
+
+Kui kasutaja parandab agenti (nt „ära lisa selleks uut abstraktsioonikihti“),
+ütle agendile, et see tagasiside kirja läheks. Agent kutsub `record_feedback`
+(category `scope_selection`, signal `negative`, reason `minimal-change`,
+summary + `task_id`). Sama muster peab korduma **kahes eri sessioonis ja kahe
+eri ülesande (`task_id`) korral**; seejärel `reflect` loob kandidaadi. Käsitsi:
+
+```bash
+evolve learn candidates --cwd ~/projektid/memo
+evolve learn show 1 --cwd ~/projektid/memo
+evolve learn confirm 1 --statement "Eelista väikeseid ja piiritletud muudatusi" \
+  --cwd ~/projektid/memo
+```
+
+`learn confirm` lisab `user_confirmation` tõendi, versioonib profiili ja
+sünkroonib memo eelistuse `evolve-scope_selection.minimal-change` outbox'i
+kaudu. Kontroll:
+
+```bash
+memo pref list --cwd ~/projektid/memo
+evolve profile --cwd ~/projektid/memo
+```
+
+Kui õppetund muutub vastuolulise tõendi tõttu `disputed`-iks, jääb memo pref
+puutumata ja context näitab hoiatust; lahenda `learn confirm ID --statement "…"`
+või `learn reject ID --reason "…"`-iga. `learn confirm`/`reject` on alati ainult
+CLI-s, mitte agendi tööriistas.
+
+### 5.4 Kogemus ja selle jagamine
+
+Kui midagi rasket õnnestus ja tahad selle kohaliku kogemusena alles hoida:
+
+> „Salvesta Evolve'is kogemus: FTS5 external-content tabeli puhul tuleb
+> pärast massiimporti käivitada rebuild.“
+
+Agent kutsub `record_experience`; käsitsi:
+
+```bash
+evolve experience add "FTS5 external-content tabeli puhul käivita pärast massiimporti rebuild" \
+  --kind gotcha --scope project --cwd ~/projektid/memo
+evolve experience list --cwd ~/projektid/memo
+```
+
+Kogemus ei ole reegel ega lähe `<evolve-context>`-i. Teise masinasse/projekti
+jagamine:
+
+```bash
+evolve export --experiences > ~/memo-kogemused.json       # salatid ja teed eemaldatud
+# teises kohas:
+evolve import-experiences ~/memo-kogemused.json            # alati untrusted
+evolve experience list --trust untrusted
+evolve experience show 1
+evolve experience verify 1 --note "kontrollisin lokaalselt"
+```
+
+Isegi `experience verify` ei loo õppetundi ega memo eelistust; see märgib
+kogemuse ainult lokaalselt kontrollituks.
+
+### 5.5 Nädalane kiirkontroll
+
+```bash
+evolve status --cwd ~/projektid/memo       # projekt, tööharud, sync, learning
+evolve report --since 7d --cwd ~/projektid/memo   # Friction Score + koond
+evolve profile --cwd ~/projektid/memo      # mida Evolve sinu kohta teab
+evolve sync --cwd ~/projektid/memo         # kui status näitas pending/failed
+evolve web                                 # read-only ülevaade 127.0.0.1:8791
+evolve export > ~/evolve-backup-$(date +%F).jsonl  # täisvarundus
+```
+
+---
+
+## 6. Sagedased olukorrad ja kiire tõrkeotsing
 
 | Olukord | Mida teha |
 |---|---|
@@ -189,7 +324,7 @@ Automaatsed mustandid on `unclassified` ega loo kunagi kandidaati.
 
 ---
 
-## 6. Viited
+## 7. Viited
 
 - Täpne spetsifikatsioon ja otsused: [`docs/architecture.md`](architecture.md)
 - Paigaldus, kõik CLI-käsud ja testid: [`README.md`](../README.md)
