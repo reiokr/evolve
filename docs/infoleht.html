@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="et">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evolve — kasutaja infoleht</title>
+<style>
+@page { size: A4; margin: 11mm 10mm 11mm 10mm; }
+* { box-sizing: border-box; }
+:root { --ink:#14202b; --muted:#536273; --border:#cfd7e0; --bg:#f4f7fa; --accent:#165a91; }
+html { background:#eef2f6; }
+body { margin:0 auto; max-width: 190mm; background:#fff; color:var(--ink);
+  font: 10.2pt/1.42 "DejaVu Sans", "Liberation Sans", Arial, sans-serif; padding: 15mm 14mm; }
+h1 { font-size: 23pt; line-height:1.12; margin:0 0 6pt; color:#0c2f4c; letter-spacing:-0.02em; }
+h1 + p { color:var(--muted); font-size:9.6pt; margin:0 0 12pt; }
+h2 { font-size: 13.2pt; color:#0c2f4c; margin: 15pt 0 6pt; padding-bottom:2.5pt;
+  border-bottom: 1.2pt solid var(--border); break-after: avoid; }
+h3 { font-size: 11pt; color: var(--accent); margin: 11pt 0 4pt; break-after: avoid; }
+p { margin: 4pt 0 6pt; }
+ul, ol { margin: 4pt 0 7pt 17pt; padding:0; }
+li { margin: 2pt 0; }
+code { font: 8.7pt/1.3 "DejaVu Sans Mono", "Liberation Mono", Consolas, monospace;
+  background: var(--bg); border: 0.5pt solid #dce3ea; border-radius: 2.5pt; padding: 0.3pt 2.4pt;
+  overflow-wrap: anywhere; }
+pre { background:var(--bg); border:1pt solid var(--border); border-radius:4pt; padding:6pt 8pt;
+  font-size:8.6pt; overflow-wrap:anywhere; white-space:pre-wrap; }
+table { width:100%; border-collapse: collapse; margin: 5pt 0 10pt; font-size: 8.9pt; }
+th, td { border: 0.6pt solid var(--border); padding: 3.4pt 4.5pt; vertical-align: top; text-align:left; }
+th { background: #eaf1f7; color:#0c2f4c; font-weight: 600; }
+tr { break-inside: avoid; }
+td:first-child { width: 43%; }
+td code { font-size: 8.1pt; }
+strong { color:#0f2940; }
+hr { border:0; border-top:0.7pt solid var(--border); margin: 11pt 0; }
+a { color: var(--accent); text-decoration:none; }
+@media print {
+  html, body { background:#fff; }
+  body { max-width:none; width:auto; margin:0; padding:0; font-size:8.55pt; line-height:1.27; }
+  h1 { font-size:17.5pt; margin:0 0 3pt; }
+  h1 + p { font-size:8.5pt; margin:0 0 6pt; }
+  h2 { font-size:10.6pt; margin:8pt 0 3.5pt; padding-bottom:1.5pt; }
+  h3 { font-size:9.2pt; margin:6pt 0 2.5pt; }
+  p { margin: 2.2pt 0 3.8pt; }
+  ul, ol { margin: 2pt 0 4pt 13pt; }
+  li { margin: 0.6pt 0; }
+  table { font-size:7.35pt; margin:2.8pt 0 5pt; }
+  th, td { padding:1.7pt 2.8pt; }
+  td:first-child { width: 42%; }
+  td code, code { font-size:7.35pt; padding:0 1.2pt; }
+  hr { margin:6pt 0; }
+  a { color:inherit; }
+}
+</style>
+</head>
+<body>
+<h1>Evolve — kasutaja infoleht</h1>
+<p><strong>Lühijuhend:</strong> mida Evolve teeb, mida sina teed ja kuidas andmeid kaitsta.
+Seis: 22.12.2026 · skeem <code>user_version=5</code> · etapid 1–5 kohalikult valmis.</p>
+<hr />
+<h2>1. Lühidalt</h2>
+<p><strong>Evolve</strong> on lokaalne koostööjärjepidevuse kiht OpenCode 2 agendile. Ta hoiab
+tööharusid, sessiooni snapshote, otsuseid, git/rewind usaldust, memo sync
+outbox'i, õppetunde, tingimuslikke strateegiaid ja portatiivseid kogemusi.</p>
+<ul>
+<li><strong>Kõik on kohalik:</strong> <code>~/.local/share/evolve/evolve.db</code> (0700/0600, WAL).
+  Ei võrguühendusi ega välist sõltuvust (Python stdlib + õhuke OpenCode plugin).</li>
+<li><strong>Memo ja Rewind jäävad eraldi süsteemideks.</strong> Evolve suhtleb nendega ainult
+  CLI/<code>--json</code> kaudu; Memosse kirjutatakse ainult <code>sync_operations</code> outbox'i ja
+  reconciler'i kaudu.</li>
+<li><strong>Reegel tekib ainult sinu kinnitusel.</strong> Agent võib koguda tagasisidet ja
+  teha ettepaneku, kuid õppetund kinnitatakse, tagasilükatakse või pööratakse
+  tagasi ainult CLI-ga.</li>
+</ul>
+<h3>Kes mida teeb</h3>
+<table>
+<thead>
+<tr>
+<th>Roll</th>
+<th>Teeb</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Plugin</strong> (<code>plugin/evolve.ts</code>)</td>
+<td>Süstib <code>&lt;evolve-context&gt;</code> esimesel kasutajapäringul ja pärast compaction'it; teeb snapshote ja telemeetria/evidence'i puhverdamise; arvutab <code>State</code>/<code>Trust</code>; käivitab harva rate-limited <code>reflect</code>-i.</td>
+</tr>
+<tr>
+<td><strong>Agent</strong> (tööriist <code>evolve</code>)</td>
+<td><code>start/attach/update_workstream</code>, <code>record_decision</code>, <code>update_session_state</code>, <code>record_feedback</code>, <code>tag_task</code>, <code>record_experience</code>; küsib <code>get_context</code>, <code>get_decisions</code>, <code>get_session_resume</code>, <code>get_project_state</code>, <code>get_evolution_report</code>.</td>
+</tr>
+<tr>
+<td><strong>Sina (CLI)</strong></td>
+<td>Õppetundide <code>learn confirm</code>/<code>reject</code>, <code>rollback-profile</code>, <code>forget</code>, <code>disable</code>/<code>enable</code>, <code>learning on/off</code>, Shared Understanding (<code>understanding set</code>), strateegiate/eksperimentide haldus (<code>strategies …</code>), kogemuse <code>verify</code>, <code>sync</code>, <code>prune</code>, <code>web</code>.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>2. Igapäevane töövoog</h2>
+<ol>
+<li><strong>Sessiooni algus:</strong> plugin kutsub <code>evolve _context</code>; plokk näitab tööharu
+   resume'i või kandidaate, aktiivseid otsuseid, kinnitatud/vaidlustatud
+   õppetunde, võimalikku strateegiavihjet ja <code>Trust</code> hinnangut. Tühi plokk on
+   uues projektis normaalne.</li>
+<li><strong>Töö käigus:</strong> agent seob/loob tööharu, salvestab otsuseid põhjenduste ja
+   alternatiividega, uuendab sessiooni seisu ning kohe pärast kasutaja parandust
+   või kiitust <code>record_feedback</code>-i. Kui ülesandeklass/signaalid on selged, kutsub
+   <code>tag_task</code>.</li>
+<li><strong>Sessiooni lõpp / compaction:</strong> snapshot salvestub automaatselt (või
+   <code>evolve snapshot</code>); vigased toolid, <code>rewind.undo</code> ja muud tõendid jõuavad
+   <code>_ingest</code> kaudu lokaalsesse hoidlasse. <code>session.compaction.ended</code> järel
+   süstitakse tööseis uuesti.</li>
+<li><strong>Sina vaatad ja otsustad:</strong> <code>evolve status</code>, <code>evolve resume</code>, <code>evolve report</code>;
+   <code>evolve learn candidates</code> → <code>learn show ID</code> → <code>learn confirm</code>/<code>reject</code>.
+   Kui <code>status</code> näitab pending/failed sync'i, käivita <code>evolve sync</code>.</li>
+<li><strong>Aeg-ajalt:</strong> <code>evolve profile</code> (mida Evolve sinu kohta teab), <code>evolve web</code>
+   (read-only ülevaade), <code>evolve export &gt; evolve-backup.jsonl</code> (varundus).</li>
+</ol>
+<hr />
+<h2>3. Kiirviited: käsud</h2>
+<p>Kõigil lugemiskäskudel on <code>--json</code>; vajadusel lisa <code>--cwd DIR</code>. Täpsed lipud:
+<code>evolve &lt;käsk&gt; --help</code>.</p>
+<h3>Ülevaade ja otsing</h3>
+<table>
+<thead>
+<tr>
+<th>Käsk</th>
+<th>Mida teeb</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>evolve status [--cwd DIR]</code></td>
+<td>identiteet, hoidla koond, projekt, tööharud, viimane snapshot, aktiivsed otsused, learning/seis, sync</td>
+</tr>
+<tr>
+<td><code>evolve resume [--workstream KEY] [--session ID]</code></td>
+<td>valitud või viimase tööharu resume + trust/drift</td>
+</tr>
+<tr>
+<td><code>evolve context --query "…"</code></td>
+<td>otsing tööharude, snapshotide, otsuste, understandingu ja õppetundide hulgast</td>
+</tr>
+<tr>
+<td><code>evolve decisions [--all]</code> / <code>evolve decision-status ID active\|superseded\|rejected</code></td>
+<td>otsused ja nende staatus</td>
+</tr>
+<tr>
+<td><code>evolve events [--session ID] [--type TYPE] [--limit N]</code></td>
+<td>pikaajalised koostöö-tõendid</td>
+</tr>
+<tr>
+<td><code>evolve profile [--cwd DIR]</code></td>
+<td>identiteet, versioonid, memo eelistused, õppetunnid, understanding, kogemuste arv, sync</td>
+</tr>
+<tr>
+<td><code>evolve web [--port 8791] [--no-open]</code></td>
+<td>kirjutuskaitstud lokaalne UI (<code>http://127.0.0.1:8791</code>)</td>
+</tr>
+</tbody>
+</table>
+<h3>Tööharud, sessioonid, otsused</h3>
+<table>
+<thead>
+<tr>
+<th>Käsk</th>
+<th>Mida teeb</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>evolve workstream list/show KEY</code></td>
+<td>aktiivsed tööharud / tööharu detail + viimased snapshotid</td>
+</tr>
+<tr>
+<td><code>evolve workstream create NAME --objective "…" [--key SLUG] [--session ID]</code></td>
+<td>uus tööharu (tavaliselt agendi tööriistaga)</td>
+</tr>
+<tr>
+<td><code>evolve workstream attach KEY --session ID [--reassign]</code></td>
+<td>seo sessioon tööharuga; snapshote korral nõuab <code>--reassign</code></td>
+</tr>
+<tr>
+<td><code>evolve workstream update KEY [--status …] [--objective …] [--next …]</code></td>
+<td>tööharu olek/plaan</td>
+</tr>
+<tr>
+<td><code>evolve session update --session ID [--objective …] [--next …] [--completed …] [--pending …] [--blocked …]</code></td>
+<td>sessiooni käsitsi seis</td>
+</tr>
+<tr>
+<td><code>evolve snapshot [--session ID] [--note "…"]</code></td>
+<td>käsitsi snapshot (dedupe'iga)</td>
+</tr>
+<tr>
+<td><code>evolve decide "…" --reason "…" --alt "…" [--session ID]</code></td>
+<td>struktuurne otsus</td>
+</tr>
+</tbody>
+</table>
+<h3>Identiteet, profiil, Shared Understanding ja kaitse</h3>
+<table>
+<thead>
+<tr>
+<th>Käsk</th>
+<th>Mida teeb</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>evolve identity show/set/export/history</code></td>
+<td>püsiv identiteet ja profiiliversioonid</td>
+</tr>
+<tr>
+<td><code>evolve rollback-profile VERSION</code></td>
+<td>taastab identiteedi + reeglid ja sünkroonib memo pref'id outbox'i kaudu</td>
+</tr>
+<tr>
+<td><code>evolve understanding show [--history]</code> / <code>understanding set --vision … --principle … --priority … --focus … --question …</code></td>
+<td>Shared Understanding (muudab ainult sina CLI-st)</td>
+</tr>
+<tr>
+<td><code>evolve learning on\|off</code></td>
+<td><code>off</code> peatab uued õppetundide kandidaadid; olemasolevad kinnitatud reeglid jäävad</td>
+</tr>
+<tr>
+<td><code>evolve disable [--project]</code> / <code>evolve enable [--project]</code></td>
+<td>lülitab jälgimise välja/taas sisse (projekt või globaalne)</td>
+</tr>
+</tbody>
+</table>
+<h3>Tagasiside ja õppetunnid</h3>
+<p>Tagasiside <code>category</code>: <code>implementation_style</code>, <code>scope_selection</code>, <code>planning</code>,
+<code>verification</code>, <code>communication</code>, <code>tool_use</code>, <code>workflow</code>, <code>friction</code>, <code>other</code>.
+Automaatsed mustandid on <code>unclassified</code> ega loo kunagi kandidaati.</p>
+<table>
+<thead>
+<tr>
+<th>Käsk</th>
+<th>Mida teeb</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>evolve feedback add --category C --signal positive\|negative\|neutral --reason SLUG [--summary "…"] [--session ID] [--task-id ID] [--lesson ID --effect supports\|contradicts]</code></td>
+<td>salvestab kategoriseeritud tagasiside (või tõendi olemasolevale õppetunnile)</td>
+</tr>
+<tr>
+<td><code>evolve feedback list [--session ID]</code></td>
+<td>tagasiside loend</td>
+</tr>
+<tr>
+<td><code>evolve reflect [--session ID] [--cwd DIR]</code></td>
+<td>Reflection Engine: kordumine ≥2 eri <code>task_id</code> ja ≥2 sessiooni → kandidaat; vastuolud → <code>disputed</code></td>
+</tr>
+<tr>
+<td><code>evolve learn candidates</code> / <code>learn list</code> / <code>learn show ID</code></td>
+<td>kandidaadid + vaidlustatud / kõik õppetunnid / detail, loendurid, tõendid</td>
+</tr>
+<tr>
+<td><code>evolve learn confirm ID [--statement "…"] [--global\|--project]</code></td>
+<td><strong>ainult sina:</strong> lisa kinnitus, versiooni profiil, sünkrooni memo pref (<code>evolve-&lt;key&gt;</code>); <code>disputed</code> nõuab <code>--statement</code>'i</td>
+</tr>
+<tr>
+<td><code>evolve learn reject ID --reason "…"</code></td>
+<td><strong>ainult sina:</strong> tagasilükkamine; kui varem kinnitatud, loob <code>pref_remove</code> op'i</td>
+</tr>
+<tr>
+<td><code>evolve report [--since 7d\|24h\|all]</code></td>
+<td>koond + Collaboration Friction Score komponendid, sync-seis</td>
+</tr>
+</tbody>
+</table>
+<h3>Strateegiad ja opt-in A/B eksperiment</h3>
+<table>
+<thead>
+<tr>
+<th>Käsk</th>
+<th>Mida teeb</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>evolve tag_task --session ID --task-class K [--signals-json JSON] [--signal NAME=BOOL]</code></td>
+<td>sessiooni ülesandeklass + signaalid (nt <code>isolated_bug</code>, <code>stable_architecture</code>); automaatne <code>repeated_patch_failures</code></td>
+</tr>
+<tr>
+<td><code>evolve strategies add KEY --task-class K --hint "…" [--when S …] [--avoid S …]</code></td>
+<td>uus tingimuslik versioon (<code>applicable_when</code> kõik peavad kehtima, <code>avoid_when</code> blokeerib)</td>
+</tr>
+<tr>
+<td><code>evolve strategies list/show KEY</code></td>
+<td>versioonid, staatused, config</td>
+</tr>
+<tr>
+<td><code>evolve strategies experiment start KEY --ratio 0.5 [--version N] [--salt TEXT]</code> / <code>experiment stop KEY</code></td>
+<td>A/B eksperiment ainult sobivale <code>task_class</code>+signaalidele; rühm on deterministlik (<code>candidate</code>/<code>control</code>)</td>
+</tr>
+<tr>
+<td><code>evolve strategies promote KEY [--version N]</code></td>
+<td>versioon <code>active</code> → tingimustele vastav sessioon saab vihje ilma A/B rühmata</td>
+</tr>
+<tr>
+<td><code>evolve strategies rollback KEY</code></td>
+<td>peatab eksperimendi või taastab eelmise aktiivse versiooni (või jätab vihje ära)</td>
+</tr>
+<tr>
+<td><code>evolve evaluate SESSION_ID --success\|--failure [--note "…"]</code></td>
+<td>sessiooni tulemus + <code>evaluations.metrics_json</code> uuendus</td>
+</tr>
+<tr>
+<td><code>evolve strategies report [--key KEY] [--min-sample N]</code></td>
+<td>rühmade ja kontekstigruppide tulemused, valimi suurus, <code>small_sample</code> hoiatus</td>
+</tr>
+</tbody>
+</table>
+<h3>Kogemused (kohalik Experience Network)</h3>
+<table>
+<thead>
+<tr>
+<th>Käsk</th>
+<th>Mida teeb</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>evolve experience add "TEKST" [--kind K] [--scope S] [--environment JSON] [--source SRC] [--trust local_verified\|untrusted]</code></td>
+<td>kohalik kogemus (salatite filter); vaikimisi <code>local_verified</code>, <strong>ei ole automaatselt reegel</strong></td>
+</tr>
+<tr>
+<td><code>evolve experience list [--trust …] [--kind K]</code> / <code>experience show ID</code></td>
+<td>kogemuste loend/detail</td>
+</tr>
+<tr>
+<td><code>evolve experience verify ID [--note "…"]</code></td>
+<td>eksplitsiitne lokaalne kontroll; märgib <code>local_verified</code>'iks ega loo õppetundi/memo pref'i</td>
+</tr>
+<tr>
+<td><code>evolve export --experiences &gt; experiences.json</code></td>
+<td>portatiivne JSON-bundle; salatid ja failiteed (<code>[path]</code>) on eemaldatud</td>
+</tr>
+<tr>
+<td><code>evolve import-experiences experiences.json [--json]</code></td>
+<td><strong>alati <code>untrusted</code></strong>, eemaldab teed/salatid, <code>import_hash</code>-iga idempotentne, vigased kirjed <code>skipped</code></td>
+</tr>
+</tbody>
+</table>
+<h3>Hooldus, varundus ja privaatsus</h3>
+<table>
+<thead>
+<tr>
+<th>Käsk</th>
+<th>Mida teeb</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>evolve sync [--force] [--check] [--cwd DIR]</code></td>
+<td>töötleb memo outbox'i pending/failed opid; <code>--check</code> raporteerib drifti ilma muutmata</td>
+</tr>
+<tr>
+<td><code>evolve export &gt; evolve-backup.jsonl</code> / <code>evolve import FILE</code></td>
+<td>täielik varundus/taastamine (kõik tabelid)</td>
+</tr>
+<tr>
+<td><code>evolve prune [--dry-run]</code></td>
+<td>kärbib vana telemeetria/events/snapshotid ja aegunud sync-opid; uusim snapshot jääb alles</td>
+</tr>
+<tr>
+<td><code>evolve forget --session ID</code> / <code>--event ID</code> / <code>--project</code> / <code>--all</code></td>
+<td>valitud andmete kustutamine; <code>--project</code> eemaldab ka projektipõhiste kinnitatud reeglite memo pref'id</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>4. Andmed, usaldus ja piirid</h2>
+<ul>
+<li><strong>Hoidla:</strong> <code>~/.local/share/evolve/evolve.db</code> (+ <code>-wal</code>/<code>-shm</code>).</li>
+<li><strong>Plugin ja agendi juhend:</strong> <code>~/.config/opencode/plugin/evolve.ts</code>,
+  <code>~/.config/opencode/evolve.md</code> (kood <code>~/projektid/evolve</code>).</li>
+<li><strong>Logi:</strong> <code>~/.local/share/opencode/log/opencode.log</code>; plugin logib ainult
+  <code>[evolve] …</code> vigu.</li>
+<li><strong>Salatite filter:</strong> kõik salvestatavad tekstiväljad (telemeetria, events,
+  feedback, decisions, snapshotid, kogemused, sync payload) läbivad mustrid
+  (<code>sk-…</code>, <code>ghp_…</code>, AWS, JWT, <code>password: …</code> jne) enne salvestust.</li>
+<li><strong>Trust:</strong> <code>high</code> = git/käiv puu kattub snapshotiga; <code>medium</code> = kontrollimatu
+  (nt pole git-andmeid); <code>low</code> / <code>verify files</code> = muutus pärast snapshoti.
+  Trust on aus vihje, mitte absoluutne tõde.</li>
+<li><strong>Reeglite kaitse:</strong> <code>learn confirm/reject</code>, <code>rollback-profile</code>, <code>disable</code>,
+  <code>learning off</code>, <code>understanding set</code>, strateegiate/eksperimentide haldus ja
+  <code>experience verify</code> on ainult CLI-s, mitte agendi tööriistas. <code>disputed</code>
+  õppetund kuvatakse kontekstis hoiatusena ega muuda memo pref'i.</li>
+<li><strong>Imporditud kogemused:</strong> alati <code>untrusted</code>; ei süstita <code>&lt;evolve-context&gt;</code>-i,
+  ei looda õppetundi/memo pref'i, ei kinnitata automaatselt. <code>verify</code> märgib
+  ainult lokaalseks kontrollituks.</li>
+<li><strong>Jälgimise väljalülitamine:</strong> <code>disable --project</code> peatab selle projekti
+  konteksti/snapshotid/ingest'i (plugin + CLI); <code>EVOLVE_DISABLED=1</code> teeb kõik
+  plugina hookid no-op'iks. <code>learning off</code> peatab uued õppetunnid, kuid
+  olemasolevad kinnitatud reeglid kehtivad edasi.</li>
+<li><strong>Mida Evolve ei tee:</strong> ei muuda AGENTS.md-d, ei kirjuta Memosse ilma
+  outbox'ita, ei tee võrguühendusi ega pilve; <code>evolve web</code> serveerib ainult
+  <code>127.0.0.1</code>-l ja ainult <code>GET</code>-päringuid.</li>
+</ul>
+<hr />
+<h2>5. Sagedased olukorrad ja kiire tõrkeotsing</h2>
+<table>
+<thead>
+<tr>
+<th>Olukord</th>
+<th>Mida teha</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Õige tööharu ei ole seotud</strong></td>
+<td><code>evolve resume</code> / <code>evolve workstream list</code>; kui vale, <code>evolve workstream attach KEY --session ID --reassign</code>; kui uus töö, <code>workstream create</code> või tööriist <code>start_workstream</code>.</td>
+</tr>
+<tr>
+<td><strong>Kontekst on tühi</strong></td>
+<td>Uues projektis ilma tööharude/otsuste/õppetundideta on tühi plokk ootuspärane. Kontrolli <code>evolve status</code>, <code>evolve profile</code>, <code>evolve sync</code>.</td>
+</tr>
+<tr>
+<td><strong>Trust näitab <code>low</code></strong></td>
+<td>Kontrolli <code>git status</code>/HEAD muutust ja <code>rewind list --path &lt;projekt&gt;</code>; see on signaal <code>verify files</code> enne vana seisu kasutamist.</td>
+</tr>
+<tr>
+<td><strong>Õppetund on <code>disputed</code></strong></td>
+<td><code>evolve learn show ID</code>; seejärel kas <code>learn confirm ID --statement "täpsustus"</code> või <code>learn reject ID --reason "…"</code>. Memo pref jääb kuni otsuseni puutumata.</td>
+</tr>
+<tr>
+<td><strong>Tahan reegli muudatust tagasi pöörata</strong></td>
+<td><code>evolve identity history</code> → <code>evolve rollback-profile VERSION</code> (taastab identiteedi + reeglid; lahknevad pref'id sync'itakse outbox'i kaudu).</td>
+</tr>
+<tr>
+<td><strong>Sync on pending/failed</strong></td>
+<td><code>evolve status</code> → <code>evolve sync</code> (vajadusel <code>--force</code>); <code>learn confirm</code>/<code>reject</code> ja <code>rollback-profile</code> on ka siis lokaalselt ohutult salvestatud, hilisem <code>sync</code> parandab memo.</td>
+</tr>
+<tr>
+<td><strong>Strateegiavihjet ei tule</strong></td>
+<td><code>strategies show KEY</code> (kas <code>experiment</code>/<code>active</code>), <code>tag_task</code> õige <code>task_class</code> + signaalid; ükski <code>avoid_when</code> signaal ei tohi olla <code>true</code>; <code>experiment</code> puhul saab vihje ainult <code>candidate</code>, mitte <code>control</code>. Vaata <code>strategies report</code>.</td>
+</tr>
+<tr>
+<td><strong>Imporditud kogemus ei ilmu kuskil</strong></td>
+<td>Nii peabki olema: <code>import-experiences</code> annab alati <code>untrusted</code> ega süstita reeglina. Vaata <code>experience list --trust untrusted</code>; <code>experience verify</code> ei tee sellest ikkagi õppetundi.</td>
+</tr>
+<tr>
+<td><strong>Plokki ei tule üldse</strong></td>
+<td>Kontrolli logist <code>grep "evolve.ts" ~/.local/share/opencode/log/opencode.log</code>; käivita käsitsi <code>evolve _context --session ses_test --mode first --query "test"</code>; uues projektis on tühi vastus normaalne.</td>
+</tr>
+<tr>
+<td><strong>Plugin ei reageeri muudatusele kohe</strong></td>
+<td><code>plugin/evolve.ts</code> on paigaldatud koopiana: käivita <code>cd ~/projektid/evolve &amp;&amp; ./install.sh</code>.</td>
+</tr>
+<tr>
+<td><strong>Tahan midagi unustada</strong></td>
+<td>Kõigepealt varunda (<code>evolve export &gt; …</code>), siis <code>evolve forget --session ID</code> / <code>--event ID</code> / <code>--project</code> / <code>--all</code>; <code>evolve prune --dry-run</code> näitab, mida koristus teeks.</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>6. Viited</h2>
+<ul>
+<li>Täpne spetsifikatsioon ja otsused: <a href="architecture.md"><code>docs/architecture.md</code></a></li>
+<li>Paigaldus, kõik CLI-käsud ja testid: <a href="../README.md"><code>README.md</code></a></li>
+<li>Hindamise juhend ja etapp 1 tulemused: <a href="eval.md"><code>docs/eval.md</code></a></li>
+<li>Agendi lühike püsiõpetus: <a href="../evolve.md"><code>evolve.md</code></a></li>
+</ul>
+</body>
+</html>

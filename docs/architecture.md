@@ -1086,6 +1086,7 @@ Nagu memo/rewind pluginates: `ctx.session.get({ sessionID })` → `location.dire
 ├── web/                       # etapp 2: index.html (read-only UI, inline CSS/JS)
 ├── docs/
 │   ├── architecture.md        # see dokument
+│   ├── infoleht.md            # kasutaja lühijuhend (HTML/PDF ka docs/ all)
 │   └── eval.md                # hindamisjuhend + tulemused (etapp 1+)
 ├── tests/
 │   ├── test_evolve.py
