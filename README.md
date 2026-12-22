@@ -36,6 +36,7 @@ Lisa `"/home/rk/.config/opencode/evolve.md"` faili `~/.config/opencode/opencode.
 
 - **Konteksti süst:** `<evolve-context>` lisatakse uue sessiooni **esimesel kasutajapäringul** ja **pärast compaction'it kohe järgmisel mudelipäringul** (ka ilma uue kasutajasõnumita). Plokk on piiratud eelarvega (vaikimisi 1500 tähemärki, `EVOLVE_CONTEXT_BUDGET`), sisaldab identiteeti, võimalikku Shared Understandingut, tööharu resume'i või kandidaatide loendit, aktiivseid otsuseid, `State`/`Trust` hinnangut ja hoiatusi. Tühi sisu = plokki ei lisata. Kui projekt on `evolve disable --project`-iga välja lülitatud, jääb plokk tühjaks ning snapshot/ingest jäetakse vahele (plugin ja CLI).
 - **Tööharud (workstreams):** uues sessioonis ei valita lihtsalt „viimast snapshot'i“, vaid tööharu. Kui esimene sõnum viitab selgelt olemasoleva tööharu key/name'ile (täpne fraas või ≥2 erinevat sisulist märksõna, mis annavad selge ülekaalu teise ees), seotakse automaatselt; muidu kuvatakse kuni 3 kandidaati ja agent kutsub `attach_workstream`, kui kasutaja jätkab ühte neist. Üks üldine sõna (nt „add“) ei seo kunagi. Uus eesmärk → `start_workstream`. Ümberseostamisel liiguvad sessiooni snapshotid uue tööharu alla ja vana tööharu osutid arvutatakse üle.
+- **Sessiooni liikumine projektide vahel:** kui OpenCode'i sessioon avatakse/liigub teise projekti kataloogi (või kutsutakse selle sessiooniga CLI-d uue projekti `--cwd`-ga), migreeritakse sessioon koos kogu projektipõhise jäljega (snapshotid, telemeetria, tõendid, otsused, tagasiside, hindamised, õppetundide tõendid) uude projekti; vana tööharu seos katkeb ja osutid arvutatakse üle, sündmus `session.migrated` salvestub. `_context` valib seejärel uue projekti tööharud/kandidaadid. Ristprojektiline `workstream attach`/`create --session`/`session attach` migreerivad samuti automaatselt; eksplitsiitne `evolve session migrate --session ID [--workstream KEY] [--cwd DIR]` on sama projekti sees idempotentne.
 - **Snapshotid:** automaatselt `session.execution.succeeded`/`session.idle` (debounce 2 s, min vahe 10 s), perioodiliselt 30 s järel kui aktiivsus muutus, kohe `compaction`/`deleted`/`shutdown`/`disposed` puhul; lisaks käsitsi `evolve snapshot`. Snapshot hoiab objektiivi, `completed/pending/blocked`, `next_action`, git branch/commit/clean/dirty + **`dirty_fingerprint`** (SHA-256 diff'ist + untracked sisuhash'idest), rewind checkpointi ja puudutatud failid. Muutmata sisu puhul uut rida ei teki. **Plaanita snapshot** (lugemissessioon ilma `update_session_state`/`todowrite`-ta, `has_plan=0`) ei kirjuta üle tööharu osuteid ega `next_action`'i; resume/compaction eelistavad viimast plaanilist snapshoti (`has_plan=1`).
 - **Compaction:** `session.hook("compaction")` lisab `event.system`-i lühikese „Preserve this working state…“ juhise (`evolve _compaction_state`) ning `session.compaction.ended` märgib sessiooni uuesti süstimiseks (`mode=compaction`).
 - **Trust:** `high` (git verified — HEAD/branch/puu või dirty_fingerprint kattub), `medium` (unverified — nt pole git-andmeid), `low` (changed since snapshot — HEAD/puu muutus või uuem rewind checkpoint; `verify files`). Ei ole absoluutne tõde, vaid aus vihje.
@@ -59,11 +60,12 @@ evolve resume [--cwd DIR] [--workstream KEY] [--session ID] [--json]
 evolve workstream create NAME --objective "…" [--key slug] [--session ID] [--reassign] [--cwd DIR]
 evolve workstream list [--all] [--cwd DIR]
 evolve workstream show KEY [--cwd DIR]
-evolve workstream attach KEY --session ID [--reassign] [--cwd DIR]
+evolve workstream attach KEY --session ID [--reassign] [--cwd DIR]   # migreerib vajadusel sessiooni teisest projektist
 evolve workstream update KEY [--status active|paused|completed|archived] [--objective "…"] [--next "…"] [--cwd DIR]
 
 # sessions & snapshots
 evolve session update --session ID [--objective "…"] [--next "…"] [--completed X ...] [--pending X ...] [--blocked X ...] [--task-class K] [--signals-json JSON] [--cwd DIR]
+evolve session migrate --session ID [--workstream KEY] [--reassign] [--cwd DIR]
 evolve session attach --session ID --workstream KEY [--reassign] [--cwd DIR]
 evolve snapshot [--session ID] [--trigger manual] [--note "…"] [--cwd DIR]
 
@@ -151,7 +153,7 @@ Memo ja Evolve on kaks sõltumatut SQLite hoidlat. Kõik memo-kirjutused (`learn
 
 ```bash
 cd ~/projektid/evolve
-/usr/bin/python3 -m unittest discover -s tests -v     # 48 testi (tests/test_evolve.py) + 2 testi (tests/test_web.py) = 50
+/usr/bin/python3 -m unittest discover -s tests -v     # 52 testi (tests/test_evolve.py) + 2 testi (tests/test_web.py) = 54
 bun test ./tests/test_plugin.ts                      # 16 testi (plugin/evolve.ts)
 ```
 

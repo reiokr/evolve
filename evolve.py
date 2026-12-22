@@ -1521,6 +1521,106 @@ def _reassign_session_workstream(conn: sqlite3.Connection, session_id: str, new_
     _reconcile_workstream_pointers(conn, int(new_ws_id), now)
 
 
+def migrate_session_to_project(conn: sqlite3.Connection, session_id: str, new_project_id: int,
+                               now: float | None = None, *,
+                               target_workstream_id: int | None = None) -> dict[str, Any] | None:
+    """Move a session (and its project-scoped trace) to another project.
+
+    Called when OpenCode reports a new session directory, or when an explicit
+    attach/create binds a session to a workstream in another project. Returns
+    migration details, or None when the session was already in the target project.
+    Caller owns the transaction and must ensure the target project exists.
+    """
+    now = now if now is not None else now_ts()
+    sess = get_session(conn, session_id)
+    if sess is None:
+        return None
+    old_pid = int(sess["project_id"])
+    new_pid = int(new_project_id)
+    if old_pid == new_pid:
+        return None
+    old_ws = int(sess["workstream_id"]) if sess["workstream_id"] is not None else None
+    new_ws = int(target_workstream_id) if target_workstream_id is not None else None
+    if new_ws is not None:
+        ws = conn.execute("SELECT * FROM workstreams WHERE id=?", (new_ws,)).fetchone()
+        if ws is None or int(ws["project_id"]) != new_pid:
+            raise EvolveError("target workstream does not belong to target project")
+    snap_ws_ids = {
+        int(r["workstream_id"]) for r in conn.execute(
+            "SELECT DISTINCT workstream_id FROM session_snapshots"
+            " WHERE session_id=? AND workstream_id IS NOT NULL", (session_id,)
+        ).fetchall()
+    }
+    old_ws_ids = set(snap_ws_ids)
+    if old_ws is not None:
+        old_ws_ids.add(old_ws)
+    lesson_ids = {
+        int(r["lesson_id"]) for r in conn.execute(
+            "SELECT DISTINCT lesson_id FROM lesson_evidence WHERE session_id=?", (session_id,)
+        ).fetchall()
+    }
+    conn.execute(
+        "UPDATE sessions SET project_id=?, workstream_id=?, updated_ts=? WHERE id=?",
+        (new_pid, new_ws, now, session_id),
+    )
+    cur_snap = conn.execute(
+        "UPDATE session_snapshots SET project_id=?, workstream_id=? WHERE session_id=?",
+        (new_pid, new_ws, session_id),
+    )
+    cur_events = conn.execute("UPDATE events SET project_id=? WHERE session_id=?", (new_pid, session_id))
+    cur_tel = conn.execute("UPDATE telemetry SET project_id=? WHERE session_id=?", (new_pid, session_id))
+    cur_fb = conn.execute(
+        "UPDATE feedback SET project_id=?, workstream_id=? WHERE session_id=?",
+        (new_pid, new_ws, session_id),
+    )
+    cur_eval = conn.execute(
+        "UPDATE evaluations SET project_id=?, workstream_id=? WHERE session_id=?",
+        (new_pid, new_ws, session_id),
+    )
+    cur_dec = conn.execute(
+        "UPDATE decisions SET project_id=?, workstream_id=? WHERE session_id=?",
+        (new_pid, new_ws, session_id),
+    )
+    cur_ev = conn.execute(
+        "UPDATE lesson_evidence SET project_id=? WHERE session_id=?", (new_pid, session_id)
+    )
+    for lid in lesson_ids:
+        _recount_lesson(conn, lid, now)
+    for wsid in old_ws_ids:
+        if conn.execute("SELECT 1 FROM workstreams WHERE id=?", (wsid,)).fetchone() is not None:
+            _reconcile_workstream_pointers(conn, wsid, now)
+    if new_ws is not None:
+        _reconcile_workstream_pointers(conn, new_ws, now)
+    info = {
+        "migrated": True,
+        "session_id": session_id,
+        "from_project_id": old_pid,
+        "to_project_id": new_pid,
+        "from_workstream_id": old_ws,
+        "to_workstream_id": new_ws,
+        "snapshots_moved": int(cur_snap.rowcount or 0),
+        "events_moved": int(cur_events.rowcount or 0),
+        "telemetry_moved": int(cur_tel.rowcount or 0),
+        "feedback_moved": int(cur_fb.rowcount or 0),
+        "evaluations_moved": int(cur_eval.rowcount or 0),
+        "decisions_moved": int(cur_dec.rowcount or 0),
+        "lesson_evidence_moved": int(cur_ev.rowcount or 0),
+    }
+    insert_event(conn, "session.migrated", {k: v for k, v in info.items() if k != "migrated"},
+                 session_id=session_id, project_id=new_pid, ts=now)
+    return info
+
+
+def _migration_line(info: dict[str, Any]) -> str:
+    return (
+        f"migrated session {info['session_id']} from project #{info['from_project_id']} to "
+        f"project #{info['to_project_id']} (snapshots={info['snapshots_moved']}, "
+        f"events={info['events_moved']}, telemetry={info['telemetry_moved']}, "
+        f"decisions={info['decisions_moved']}, feedback={info['feedback_moved']}, "
+        f"evaluations={info['evaluations_moved']}, lesson_evidence={info['lesson_evidence_moved']})"
+    )
+
+
 def _pick_workstream_for_context(conn: sqlite3.Connection, project_id: int, session_row: sqlite3.Row,
                                  mode: str, query: str, now: float) -> dict[str, Any]:
     """Resolve/attach a workstream for a context request.
@@ -1748,7 +1848,10 @@ def write_snapshot(conn: sqlite3.Connection, session_id: str, cwd: str | None, t
     with write_txn(conn):
         project = ensure_project(conn, cwd, ts)
         existing = get_session(conn, session_id)
-        project_id = int(existing["project_id"]) if existing is not None else int(project["id"])
+        if existing is not None and int(existing["project_id"]) != int(project["id"]):
+            # The session's directory moved to another project: carry its trace along.
+            migrate_session_to_project(conn, session_id, int(project["id"]), ts)
+        project_id = int(project["id"])
         session_row = ensure_session(conn, session_id, project_id, ts)
         # reactivate idle session when new work arrives (except archived)
         if session_row["status"] == "idle" and trigger not in ("deleted",):
@@ -2097,6 +2200,10 @@ def build_context(conn: sqlite3.Connection, *, cwd: str, session_id: str, mode: 
         if sess is None:
             ensure_session(conn, session_id, int(project["id"]), now)
             sess = get_session(conn, session_id)
+        elif int(sess["project_id"]) != int(project["id"]):
+            # OpenCode reports the session directory per hook; a moved session follows its trace.
+            migrate_session_to_project(conn, session_id, int(project["id"]), now)
+            sess = get_session(conn, session_id)
         project_id = int(sess["project_id"])
         if sess["status"] == "idle":
             conn.execute("UPDATE sessions SET status='active', updated_ts=? WHERE id=?", (now, session_id))
@@ -2380,7 +2487,10 @@ def _build_resume_payload(conn: sqlite3.Connection, cwd: str | None, workstream_
     else:
         sess = get_session(conn, session_id) if session_id else None
         if sess is not None and sess["workstream_id"] is not None:
-            ws_row = conn.execute("SELECT * FROM workstreams WHERE id=?", (sess["workstream_id"],)).fetchone()
+            ws_row = conn.execute(
+                "SELECT * FROM workstreams WHERE id=? AND project_id=?",
+                (sess["workstream_id"], project_id),
+            ).fetchone()
         if ws_row is None:
             ws_row = conn.execute(
                 "SELECT * FROM workstreams WHERE project_id=? AND status IN ('active','paused')"
@@ -2442,7 +2552,8 @@ def build_compaction_state(conn: sqlite3.Connection, cwd: str, session_id: str,
     project_id = int(project_row["id"])
     ws_row = None
     if sess is not None and sess["workstream_id"] is not None:
-        ws_row = conn.execute("SELECT * FROM workstreams WHERE id=?", (sess["workstream_id"],)).fetchone()
+        ws_row = conn.execute("SELECT * FROM workstreams WHERE id=? AND project_id=?",
+                              (sess["workstream_id"], project_id)).fetchone()
     snap_row = latest_planful_snapshot_for_session(conn, session_id) if sess is not None else None
     if snap_row is None and ws_row is not None:
         snap_row = latest_snapshot_for_workstream(conn, int(ws_row["id"]))
@@ -4021,12 +4132,17 @@ def cmd_workstream(args: argparse.Namespace) -> int:
             )
             ws_id = int(cur.lastrowid)
             attached = False
+            migration = None
             if args.session:
                 sess = get_session(conn, args.session)
                 if sess is None:
                     sess = ensure_session(conn, args.session, int(project["id"]), now)
                 elif int(sess["project_id"]) != int(project["id"]):
-                    raise EvolveError("session belongs to a different project")
+                    migration = migrate_session_to_project(
+                        conn, args.session, int(project["id"]), now,
+                        target_workstream_id=ws_id,
+                    )
+                    sess = get_session(conn, args.session)
                 existing_ws = sess["workstream_id"]
                 if existing_ws is not None and int(existing_ws) != ws_id:
                     if session_count_snapshots(conn, args.session) > 0 and not args.reassign:
@@ -4044,6 +4160,8 @@ def cmd_workstream(args: argparse.Namespace) -> int:
             if args.session:
                 payload_resume = _build_resume_payload(conn, cwd, workstream_key=key, session_id=args.session, now=now)
         payload = {"workstream": ws_d, "session_id": args.session, "attached": attached}
+        if migration is not None:
+            payload["migration"] = migration
         if payload_resume is not None:
             payload["resume"] = payload_resume
         if args.json:
@@ -4052,6 +4170,8 @@ def cmd_workstream(args: argparse.Namespace) -> int:
             print(f"created workstream {ws_d['key']} [{ws_d['status']}] — {ws_d['name']}")
             if attached:
                 print(f"attached session {args.session} to workstream {ws_d['key']}")
+                if migration is not None:
+                    print(_migration_line(migration))
         return 0
 
     if sub == "list":
@@ -4113,6 +4233,7 @@ def cmd_workstream(args: argparse.Namespace) -> int:
 
     if sub == "attach":
         now = now_ts()
+        migration = None
         with write_txn(conn):
             project = ensure_project(conn, cwd, now)
             ws = find_workstream(conn, int(project["id"]), args.key)
@@ -4124,7 +4245,11 @@ def cmd_workstream(args: argparse.Namespace) -> int:
             if sess is None:
                 sess = ensure_session(conn, args.session, int(project["id"]), now)
             elif int(sess["project_id"]) != int(project["id"]):
-                raise EvolveError("session belongs to a different project")
+                migration = migrate_session_to_project(
+                    conn, args.session, int(project["id"]), now,
+                    target_workstream_id=int(ws["id"]),
+                )
+                sess = get_session(conn, args.session)
             old_ws_id = sess["workstream_id"]
             if old_ws_id is not None and int(old_ws_id) != int(ws["id"]):
                 if session_count_snapshots(conn, args.session) > 0 and not args.reassign:
@@ -4139,10 +4264,14 @@ def cmd_workstream(args: argparse.Namespace) -> int:
             ws_d = workstream_dict(ws)
             resume = _build_resume_payload(conn, cwd, workstream_key=ws_d["key"], session_id=args.session, now=now)
         payload = {"session_id": args.session, "attached": True, "workstream": ws_d, "resume": resume}
+        if migration is not None:
+            payload["migration"] = migration
         if args.json:
             json_dump(payload)
         else:
             print(f"attached session {args.session} to workstream {ws_d['key']} — {ws_d['name']}")
+            if migration is not None:
+                print(_migration_line(migration))
             print(resume["text"])
         return 0
 
@@ -4197,7 +4326,8 @@ def cmd_decide(args: argparse.Namespace) -> int:
             if sess is None:
                 sess = ensure_session(conn, args.session, project_id, now)
             elif int(sess["project_id"]) != project_id:
-                raise EvolveError("session belongs to a different project")
+                migrate_session_to_project(conn, args.session, project_id, now)
+                sess = get_session(conn, args.session)
             workstream_id = sess["workstream_id"]
         old_id = None
         if args.supersedes is not None:
@@ -4316,7 +4446,8 @@ def cmd_session(args: argparse.Namespace) -> int:
             if sess is None:
                 sess = ensure_session(conn, args.session, int(project["id"]), now)
             elif int(sess["project_id"]) != int(project["id"]):
-                raise EvolveError("session belongs to a different project")
+                migrate_session_to_project(conn, args.session, int(project["id"]), now)
+                sess = get_session(conn, args.session)
             manual = _loads_json(sess["manual_json"], {}) if sess["manual_json"] else {}
             if not isinstance(manual, dict):
                 manual = {}
@@ -4366,7 +4497,72 @@ def cmd_session(args: argparse.Namespace) -> int:
                   (f" [workstream={payload['workstream_id']}]" if payload.get("workstream_id") else ""))
         return 0
 
+    if sub == "migrate":
+        migrated_info = None
+        with write_txn(conn):
+            project = ensure_project(conn, cwd, now)
+            project_id = int(project["id"])
+            sess = get_session(conn, args.session)
+            if sess is None:
+                raise EvolveError(f"session {args.session!r} does not exist")
+            target_ws = None
+            if args.workstream:
+                target_ws = find_workstream(conn, project_id, args.workstream)
+                if target_ws is None:
+                    raise EvolveError(f"workstream {args.workstream!r} not found in this project")
+                if target_ws["status"] not in ("active", "paused"):
+                    raise EvolveError(
+                        f"cannot attach to workstream {target_ws['key']!r} with status {target_ws['status']!r}"
+                    )
+            if int(sess["project_id"]) != project_id:
+                migrated_info = migrate_session_to_project(
+                    conn, args.session, project_id, now,
+                    target_workstream_id=int(target_ws["id"]) if target_ws is not None else None,
+                )
+                if target_ws is not None:
+                    conn.execute("UPDATE sessions SET workstream_id=?, updated_ts=? WHERE id=?",
+                                 (target_ws["id"], now, args.session))
+                    _reassign_session_workstream(conn, args.session, int(target_ws["id"]), None, now)
+            elif target_ws is not None:
+                old_ws_id = sess["workstream_id"]
+                if old_ws_id is not None and int(old_ws_id) != int(target_ws["id"]):
+                    if session_count_snapshots(conn, args.session) > 0 and not args.reassign:
+                        raise EvolveError(
+                            "session already has snapshots under another workstream; pass --reassign / reassign=true"
+                        )
+                conn.execute("UPDATE sessions SET workstream_id=?, updated_ts=? WHERE id=?",
+                             (target_ws["id"], now, args.session))
+                _reassign_session_workstream(conn, args.session, int(target_ws["id"]),
+                                             int(old_ws_id) if old_ws_id is not None else None, now)
+            sess = get_session(conn, args.session)
+            ws_row = None
+            if sess["workstream_id"] is not None:
+                ws_row = conn.execute("SELECT * FROM workstreams WHERE id=? AND project_id=?",
+                                      (sess["workstream_id"], project_id)).fetchone()
+            ws_d = workstream_dict(ws_row) if ws_row is not None else None
+            resume = _build_resume_payload(conn, cwd, workstream_key=ws_d["key"] if ws_d else None,
+                                           session_id=args.session, now=now)
+        payload = {
+            "session_id": args.session,
+            "migrated": migrated_info is not None,
+            "migration": migrated_info,
+            "workstream": ws_d,
+            "resume": resume,
+        }
+        if args.json:
+            json_dump(payload)
+        else:
+            if migrated_info is not None:
+                print(_migration_line(migrated_info))
+            else:
+                print(f"session {args.session} is already in this project")
+            if ws_d is not None:
+                print(f"workstream {ws_d['key']} — {ws_d['name']}")
+            print(resume["text"])
+        return 0
+
     if sub == "attach":
+        migration = None
         with write_txn(conn):
             project = ensure_project(conn, cwd, now)
             ws = find_workstream(conn, int(project["id"]), args.workstream)
@@ -4378,7 +4574,11 @@ def cmd_session(args: argparse.Namespace) -> int:
             if sess is None:
                 sess = ensure_session(conn, args.session, int(project["id"]), now)
             elif int(sess["project_id"]) != int(project["id"]):
-                raise EvolveError("session belongs to a different project")
+                migration = migrate_session_to_project(
+                    conn, args.session, int(project["id"]), now,
+                    target_workstream_id=int(ws["id"]),
+                )
+                sess = get_session(conn, args.session)
             old_ws_id = sess["workstream_id"]
             if old_ws_id is not None and int(old_ws_id) != int(ws["id"]):
                 if session_count_snapshots(conn, args.session) > 0 and not args.reassign:
@@ -4391,10 +4591,14 @@ def cmd_session(args: argparse.Namespace) -> int:
                                          int(old_ws_id) if old_ws_id is not None else None, now)
             ws_d = workstream_dict(conn.execute("SELECT * FROM workstreams WHERE id=?", (ws["id"],)).fetchone())
         payload = {"session_id": args.session, "attached": True, "workstream": ws_d}
+        if migration is not None:
+            payload["migration"] = migration
         if args.json:
             json_dump(payload)
         else:
             print(f"attached session {args.session} to workstream {ws_d['key']} — {ws_d['name']}")
+            if migration is not None:
+                print(_migration_line(migration))
         return 0
     raise EvolveError(f"unknown session subcommand {sub!r}")
 
@@ -4434,7 +4638,8 @@ def cmd_feedback(args: argparse.Namespace) -> int:
                 if sess is None:
                     sess = ensure_session(conn, args.session, project_id, now)
                 elif int(sess["project_id"]) != project_id:
-                    raise EvolveError("session belongs to a different project")
+                    migrate_session_to_project(conn, args.session, project_id, now)
+                    sess = get_session(conn, args.session)
                 else:
                     conn.execute("UPDATE sessions SET updated_ts=? WHERE id=?", (now, args.session))
                 workstream_id = sess["workstream_id"]
@@ -4809,7 +5014,8 @@ def cmd_tag_task(args: argparse.Namespace) -> int:
         if sess is None:
             sess = ensure_session(conn, args.session, project_id, now)
         elif int(sess["project_id"]) != project_id:
-            raise EvolveError("session belongs to a different project")
+            migrate_session_to_project(conn, args.session, project_id, now)
+            sess = get_session(conn, args.session)
         existing = _loads_json(sess["task_signals_json"], {})
         signals: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
         signals.update(provided)
@@ -6011,6 +6217,11 @@ def cmd__context(args: argparse.Namespace) -> int:
 def cmd__compaction_state(args: argparse.Namespace) -> int:
     conn = connect()
     cwd = _cwd(args)
+    sess = get_session(conn, args.session)
+    proj = find_project(conn, cwd)
+    if sess is not None and proj is not None and int(sess["project_id"]) != int(proj["id"]):
+        with write_txn(conn):
+            migrate_session_to_project(conn, args.session, int(proj["id"]), now_ts())
     text = build_compaction_state(conn, cwd, args.session, budget=args.budget)
     if text:
         sys.stdout.write(text + "\n")
@@ -6606,6 +6817,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--blocked", action="append", default=None, metavar="ITEM")
     p.add_argument("--task-class"); p.add_argument("--signals-json")
     add_cwd(p); add_json(p); p.set_defaults(func=cmd_session)
+    p = ssub.add_parser("migrate", help="move a session (and its snapshots/telemetry/evidence) to this project")
+    p.add_argument("--session", required=True); p.add_argument("--workstream")
+    p.add_argument("--reassign", action="store_true"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_session)
     p = ssub.add_parser("attach", help="attach a session to a workstream")
     p.add_argument("--session", required=True); p.add_argument("--workstream", required=True)
     p.add_argument("--reassign", action="store_true"); add_cwd(p); add_json(p); p.set_defaults(func=cmd_session)

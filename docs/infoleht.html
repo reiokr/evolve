@@ -184,7 +184,7 @@ outbox'i, õppetunde, tingimuslikke strateegiaid ja portatiivseid kogemusi.</p>
 </tr>
 <tr>
 <td><code>evolve workstream attach KEY --session ID [--reassign]</code></td>
-<td>seo sessioon tööharuga; snapshote korral nõuab <code>--reassign</code></td>
+<td>seo sessioon tööharuga; snapshote korral nõuab <code>--reassign</code> (vajadusel migreerib sessiooni teisest projektist)</td>
 </tr>
 <tr>
 <td><code>evolve workstream update KEY [--status …] [--objective …] [--next …]</code></td>
@@ -193,6 +193,10 @@ outbox'i, õppetunde, tingimuslikke strateegiaid ja portatiivseid kogemusi.</p>
 <tr>
 <td><code>evolve session update --session ID [--objective …] [--next …] [--completed …] [--pending …] [--blocked …]</code></td>
 <td>sessiooni käsitsi seis</td>
+</tr>
+<tr>
+<td><code>evolve session migrate --session ID [--workstream KEY] [--cwd DIR]</code></td>
+<td>liigutab sessiooni ja selle jälje (snapshotid, telemeetria, tõendid, otsused, tagasiside) praegusesse projekti; valikuline tööharu</td>
 </tr>
 <tr>
 <td><code>evolve snapshot [--session ID] [--note "…"]</code></td>
@@ -519,6 +523,10 @@ evolve export &gt; ~/evolve-backup-$(date +%F).jsonl  # täisvarundus
 <tr>
 <td><strong>Õige tööharu ei ole seotud</strong></td>
 <td><code>evolve resume</code> / <code>evolve workstream list</code>; kui vale, <code>evolve workstream attach KEY --session ID --reassign</code>; kui uus töö, <code>workstream create</code> või tööriist <code>start_workstream</code>.</td>
+</tr>
+<tr>
+<td><strong>Sessioon oli varem teise projekti all</strong></td>
+<td>Ava/liigu uue projekti kataloogi või lisa <code>--cwd &lt;uue projekti kataloog&gt;</code>: <code>evolve workstream attach KEY --session ID</code> või <code>evolve session migrate --session ID --workstream KEY</code> migreerib sessiooni ja kogu selle jälje (snapshotid, otsused, tagasiside, telemeetria); <code>forget --session</code> pole vaja.</td>
 </tr>
 <tr>
 <td><strong>Kontekst on tühi</strong></td>

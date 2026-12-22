@@ -75,9 +75,10 @@ Kõigil lugemiskäskudel on `--json`; vajadusel lisa `--cwd DIR`. Täpsed lipud:
 |---|---|
 | `evolve workstream list/show KEY` | aktiivsed tööharud / tööharu detail + viimased snapshotid |
 | `evolve workstream create NAME --objective "…" [--key SLUG] [--session ID]` | uus tööharu (tavaliselt agendi tööriistaga) |
-| `evolve workstream attach KEY --session ID [--reassign]` | seo sessioon tööharuga; snapshote korral nõuab `--reassign` |
+| `evolve workstream attach KEY --session ID [--reassign]` | seo sessioon tööharuga; snapshote korral nõuab `--reassign` (vajadusel migreerib sessiooni teisest projektist) |
 | `evolve workstream update KEY [--status …] [--objective …] [--next …]` | tööharu olek/plaan |
 | `evolve session update --session ID [--objective …] [--next …] [--completed …] [--pending …] [--blocked …]` | sessiooni käsitsi seis |
+| `evolve session migrate --session ID [--workstream KEY] [--cwd DIR]` | liigutab sessiooni ja selle jälje (snapshotid, telemeetria, tõendid, otsused, tagasiside) praegusesse projekti; valikuline tööharu |
 | `evolve snapshot [--session ID] [--note "…"]` | käsitsi snapshot (dedupe'iga) |
 | `evolve decide "…" --reason "…" --alt "…" [--session ID]` | struktuurne otsus |
 
@@ -311,6 +312,7 @@ evolve export > ~/evolve-backup-$(date +%F).jsonl  # täisvarundus
 | Olukord | Mida teha |
 |---|---|
 | **Õige tööharu ei ole seotud** | `evolve resume` / `evolve workstream list`; kui vale, `evolve workstream attach KEY --session ID --reassign`; kui uus töö, `workstream create` või tööriist `start_workstream`. |
+| **Sessioon oli varem teise projekti all** | Ava/liigu uue projekti kataloogi või lisa `--cwd <uue projekti kataloog>`: `evolve workstream attach KEY --session ID` või `evolve session migrate --session ID --workstream KEY` migreerib sessiooni ja kogu selle jälje (snapshotid, otsused, tagasiside, telemeetria); `forget --session` pole vaja. |
 | **Kontekst on tühi** | Uues projektis ilma tööharude/otsuste/õppetundideta on tühi plokk ootuspärane. Kontrolli `evolve status`, `evolve profile`, `evolve sync`. |
 | **Trust näitab `low`** | Kontrolli `git status`/HEAD muutust ja `rewind list --path <projekt>`; see on signaal `verify files` enne vana seisu kasutamist. |
 | **Õppetund on `disputed`** | `evolve learn show ID`; seejärel kas `learn confirm ID --statement "täpsustus"` või `learn reject ID --reason "…"`. Memo pref jääb kuni otsuseni puutumata. |

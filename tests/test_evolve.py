@@ -265,6 +265,296 @@ class IdentityAndWorkstreamTests(EvolveTestBase):
         self.assertIn("not found", missing.stderr)
 
 
+class SessionMigrationTests(EvolveTestBase):
+    def _project_id(self, root: Path) -> int:
+        conn = self.db()
+        row = conn.execute("SELECT id FROM projects WHERE root=?", (os.path.realpath(str(root)),)).fetchone()
+        conn.close()
+        self.assertIsNotNone(row)
+        return int(row["id"])
+
+    def test_cross_project_attach_migrates_session_and_trace(self) -> None:
+        other = self.root / "other-work"
+        other.mkdir()
+        self.evolve_json("workstream", "create", "Old goal", "--key", "old-goal",
+                         "--objective", "Old objective", "--session", "ses_mig")
+        self.evolve_json("session", "update", "--session", "ses_mig",
+                         "--objective", "Migrated objective", "--next", "Migrated next",
+                         "--pending", "Keep me")
+        snap = self.evolve_json("snapshot", "--session", "ses_mig")["snapshot"]
+        self.evolve_json("decide", "Keep decision", "--session", "ses_mig", "--reason", "Because")
+        self.evolve_json("feedback", "add", "--category", "implementation_style", "--signal", "negative",
+                         "--reason", "unnecessary-complexity", "--summary", "Too complex",
+                         "--session", "ses_mig", "--task-id", "task-1")
+        self.evolve_json("feedback", "add", "--category", "implementation_style", "--signal", "negative",
+                         "--reason", "unnecessary-complexity", "--summary", "Too complex again",
+                         "--session", "ses_fb_other", "--task-id", "task-2")
+        reflected = self.evolve_json("reflect")
+        self.assertEqual(len(reflected["created"]), 1)
+        self.evolve_json("evaluate", "ses_mig", "--success")
+
+        project_a = self._project_id(self.work)
+        self.evolve_json("workstream", "create", "New goal", "--key", "new-goal",
+                         "--objective", "New objective", "--cwd", other)
+        project_b = self._project_id(other)
+        att = self.evolve_json("workstream", "attach", "new-goal", "--session", "ses_mig",
+                               "--cwd", other)
+        self.assertTrue(att["attached"])
+        self.assertEqual(att["workstream"]["key"], "new-goal")
+        mig = att["migration"]
+        self.assertTrue(mig["migrated"])
+        self.assertEqual(mig["from_project_id"], project_a)
+        self.assertEqual(mig["to_project_id"], project_b)
+        self.assertEqual(mig["from_workstream_id"], self.evolve_json(
+            "workstream", "show", "old-goal", cwd=self.work)["workstream"]["id"])
+        self.assertEqual(mig["to_workstream_id"], att["workstream"]["id"])
+        self.assertEqual(mig["snapshots_moved"], 1)
+        self.assertEqual(mig["decisions_moved"], 1)
+        self.assertEqual(mig["feedback_moved"], 1)
+        self.assertEqual(mig["evaluations_moved"], 1)
+        self.assertEqual(mig["lesson_evidence_moved"], 1)
+        self.assertGreaterEqual(mig["telemetry_moved"], 1)
+        self.assertGreaterEqual(mig["events_moved"], 2)
+
+        conn = self.db()
+        sess = conn.execute("SELECT * FROM sessions WHERE id='ses_mig'").fetchone()
+        self.assertEqual(sess["project_id"], project_b)
+        self.assertEqual(sess["workstream_id"], att["workstream"]["id"])
+        manual = json.loads(sess["manual_json"])
+        self.assertEqual(manual["objective"], "Migrated objective")
+        self.assertEqual(manual["pending"], ["Keep me"])
+        snaps = conn.execute(
+            "SELECT project_id, workstream_id FROM session_snapshots WHERE session_id='ses_mig'"
+        ).fetchall()
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0]["project_id"], project_b)
+        self.assertEqual(snaps[0]["workstream_id"], att["workstream"]["id"])
+        for table in ("events", "telemetry", "decisions", "feedback", "evaluations", "lesson_evidence"):
+            in_new = conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE session_id='ses_mig' AND project_id=?",
+                (project_b,),
+            ).fetchone()["n"]
+            in_old = conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE session_id='ses_mig' AND project_id=?",
+                (project_a,),
+            ).fetchone()["n"]
+            self.assertGreaterEqual(in_new, 1, table)
+            self.assertEqual(in_old, 0, table)
+        conn.close()
+
+        # Old workstream no longer points at the migrated session/snapshot.
+        old_ws = self.evolve_json("workstream", "show", "old-goal", cwd=self.work)
+        self.assertEqual(old_ws["snapshots"], [])
+        self.assertEqual(old_ws["sessions_count"], 0)
+        self.assertIsNone(old_ws["workstream"]["last_session_id"])
+        self.assertIsNone(old_ws["workstream"]["last_snapshot_id"])
+        self.assertEqual(self.evolve_json("decisions", cwd=self.work), [])
+        # New workstream owns the preserved snapshot and session; resume works from the new project.
+        new_ws = self.evolve_json("workstream", "show", "new-goal", cwd=other)
+        self.assertEqual(len(new_ws["snapshots"]), 1)
+        self.assertEqual(new_ws["snapshots"][0]["id"], snap["id"])
+        self.assertEqual(new_ws["snapshots"][0]["project_id"], project_b)
+        self.assertEqual(new_ws["sessions_count"], 1)
+        self.assertEqual(new_ws["workstream"]["last_session_id"], "ses_mig")
+        self.assertEqual(new_ws["workstream"]["last_snapshot_id"], snap["id"])
+        res = self.evolve_json("resume", "--cwd", other, "--session", "ses_mig")
+        self.assertEqual(res["workstream"]["key"], "new-goal")
+        self.assertEqual(res["snapshot"]["objective"], "Migrated objective")
+        self.assertEqual(res["snapshot"]["next_action"], "Migrated next")
+        self.assertIn("Keep decision", [d["decision"] for d in res["decisions"]])
+        # Decision and a `session.migrated` audit event moved/landed in the new project.
+        moved_decisions = self.evolve_json("decisions", cwd=other)
+        self.assertEqual([d["decision"] for d in moved_decisions], ["Keep decision"])
+        mig_events = self.evolve_json("events", "--session", "ses_mig", "--type", "session.migrated")
+        self.assertEqual(len(mig_events), 1)
+        self.assertEqual(mig_events[0]["project_id"], project_b)
+        self.assertEqual(mig_events[0]["payload"]["from_project_id"], project_a)
+
+    def test_context_auto_migrates_moved_session_and_picks_new_project_workstreams(self) -> None:
+        other = self.root / "other-work"
+        other.mkdir()
+        self.evolve_json("workstream", "create", "Old Alpha", "--key", "alpha",
+                         "--objective", "Alpha objective", "--session", "ses_move")
+        self.evolve_json("session", "update", "--session", "ses_move",
+                         "--objective", "Alpha saved state", "--next", "Alpha next step")
+        self.evolve_json("snapshot", "--session", "ses_move")
+        self.evolve_json("workstream", "create", "Beta site", "--key", "beta",
+                         "--objective", "Build beta website", "--session", "ses_beta", cwd=other)
+        self.evolve_json("snapshot", "--session", "ses_beta", cwd=other)
+        project_a = self._project_id(self.work)
+        project_b = self._project_id(other)
+
+        # Continuing the old session from the new directory migrates it, then auto-attaches there.
+        ctx = self.evolve_json("_context", "--session", "ses_move", "--mode", "first",
+                               "--query", "continue beta work", "--cwd", other)
+        self.assertTrue(ctx["attached"])
+        self.assertTrue(ctx["auto_attached"])
+        self.assertEqual(ctx["workstream"]["key"], "beta")
+        self.assertIn("Workstream: beta — Build beta website", ctx["block"])
+        conn = self.db()
+        sess = conn.execute("SELECT project_id, workstream_id FROM sessions WHERE id='ses_move'").fetchone()
+        self.assertEqual(sess["project_id"], project_b)
+        self.assertEqual(sess["workstream_id"], ctx["workstream"]["id"])
+        snaps = conn.execute(
+            "SELECT project_id, workstream_id FROM session_snapshots WHERE session_id='ses_move'"
+        ).fetchall()
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0]["project_id"], project_b)
+        self.assertEqual(snaps[0]["workstream_id"], ctx["workstream"]["id"])
+        conn.close()
+        old_ws = self.evolve_json("workstream", "show", "alpha", cwd=self.work)
+        self.assertEqual(old_ws["snapshots"], [])
+        self.assertEqual(old_ws["sessions_count"], 0)
+        self.assertIsNone(old_ws["workstream"]["last_session_id"])
+        self.assertIsNone(old_ws["workstream"]["last_snapshot_id"])
+
+        # No strong match in the new project: still migrate, detach from the foreign workstream,
+        # and offer the new project's workstream as a candidate.
+        self.evolve_json("snapshot", "--session", "ses_cand")
+        ctx2 = self.evolve_json("_context", "--session", "ses_cand", "--mode", "first",
+                                "--query", "jätkame hoopis täiesti muud teemat", "--cwd", other)
+        self.assertFalse(ctx2["attached"])
+        self.assertFalse(ctx2["auto_attached"])
+        self.assertEqual([c["key"] for c in ctx2["candidates"]], ["beta"])
+        conn = self.db()
+        cand = conn.execute("SELECT project_id, workstream_id FROM sessions WHERE id='ses_cand'").fetchone()
+        self.assertEqual(cand["project_id"], project_b)
+        self.assertIsNone(cand["workstream_id"])
+        snap = conn.execute(
+            "SELECT project_id, workstream_id FROM session_snapshots WHERE session_id='ses_cand'"
+        ).fetchone()
+        self.assertEqual(snap["project_id"], project_b)
+        self.assertIsNone(snap["workstream_id"])
+        conn.close()
+        conn = self.db()
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM session_snapshots WHERE session_id='ses_move' AND project_id=?",
+                (project_a,),
+            ).fetchone()["n"], 0)
+        conn.close()
+
+    def test_snapshot_auto_migration_and_explicit_migrate_commands(self) -> None:
+        other = self.root / "other-work"
+        other.mkdir()
+        self.evolve_json("workstream", "create", "Old snap", "--key", "old-snap",
+                         "--session", "ses_snapauto")
+        self.evolve_json("session", "update", "--session", "ses_snapauto",
+                         "--objective", "Keep objective", "--next", "Keep next")
+        self.evolve_json("snapshot", "--session", "ses_snapauto")
+        # A snapshot taken through the plugin/CLI from the new directory migrates the session first.
+        snap_res = self.evolve_json("snapshot", "--session", "ses_snapauto",
+                                    "--note", "from new project", cwd=other)
+        self.assertIsNone(snap_res["skipped"])
+        self.assertEqual(snap_res["snapshot"]["note"], "from new project")
+        self.assertEqual(snap_res["snapshot"]["objective"], "Keep objective")
+        project_b = self._project_id(other)
+        conn = self.db()
+        sess = conn.execute("SELECT project_id, workstream_id FROM sessions WHERE id='ses_snapauto'").fetchone()
+        self.assertEqual(sess["project_id"], project_b)
+        self.assertIsNone(sess["workstream_id"])
+        self.assertTrue(all(r["project_id"] == project_b and r["workstream_id"] is None for r in conn.execute(
+            "SELECT project_id, workstream_id FROM session_snapshots WHERE session_id='ses_snapauto'"
+        ).fetchall()))
+        conn.close()
+        old_ws = self.evolve_json("workstream", "show", "old-snap", cwd=self.work)
+        self.assertEqual(old_ws["snapshots"], [])
+        self.assertEqual(old_ws["sessions_count"], 0)
+
+        self.evolve_json("workstream", "create", "Beta work", "--key", "beta",
+                         "--objective", "Beta objective", "--cwd", other)
+        # Same-project explicit migrate: idempotent move flag, optional workstream attach.
+        same = self.evolve_json("session", "migrate", "--session", "ses_snapauto",
+                                "--workstream", "beta", "--cwd", other)
+        self.assertFalse(same["migrated"])
+        self.assertIsNone(same["migration"])
+        self.assertEqual(same["workstream"]["key"], "beta")
+        conn = self.db()
+        self.assertEqual(conn.execute("SELECT workstream_id FROM sessions WHERE id='ses_snapauto'").fetchone()[0],
+                         same["workstream"]["id"])
+        self.assertTrue(all(r["workstream_id"] == same["workstream"]["id"] for r in conn.execute(
+            "SELECT workstream_id FROM session_snapshots WHERE session_id='ses_snapauto'"
+        ).fetchall()))
+        conn.close()
+
+        # Fresh session in project A -> explicit cross-project migrate with workstream.
+        self.evolve_json("snapshot", "--session", "ses_explicit")
+        moved = self.evolve_json("session", "migrate", "--session", "ses_explicit",
+                                 "--workstream", "beta", "--cwd", other)
+        self.assertTrue(moved["migrated"])
+        self.assertEqual(moved["migration"]["snapshots_moved"], 1)
+        self.assertEqual(moved["workstream"]["key"], "beta")
+        again = self.evolve_json("session", "migrate", "--session", "ses_explicit", "--cwd", other)
+        self.assertFalse(again["migrated"])
+        conn = self.db()
+        row = conn.execute("SELECT project_id, workstream_id FROM sessions WHERE id='ses_explicit'").fetchone()
+        self.assertEqual(row["project_id"], project_b)
+        self.assertEqual(row["workstream_id"], moved["workstream"]["id"])
+        conn.close()
+
+        # workstream create --session and session attach also migrate across projects.
+        self.evolve_json("snapshot", "--session", "ses_create")
+        created = self.evolve_json("workstream", "create", "Gamma", "--key", "gamma",
+                                   "--session", "ses_create", "--cwd", other)
+        self.assertTrue(created["attached"])
+        self.assertTrue(created["migration"]["migrated"])
+        self.assertEqual(created["migration"]["snapshots_moved"], 1)
+        conn = self.db()
+        row = conn.execute("SELECT project_id, workstream_id FROM sessions WHERE id='ses_create'").fetchone()
+        self.assertEqual(row["project_id"], project_b)
+        self.assertEqual(row["workstream_id"], created["workstream"]["id"])
+        self.assertEqual(conn.execute(
+            "SELECT workstream_id FROM session_snapshots WHERE session_id='ses_create'"
+        ).fetchone()[0], created["workstream"]["id"])
+        conn.close()
+
+        self.evolve_json("snapshot", "--session", "ses_attach")
+        attached = self.evolve_json("session", "attach", "--session", "ses_attach",
+                                    "--workstream", "beta", "--cwd", other)
+        self.assertTrue(attached["attached"])
+        self.assertTrue(attached["migration"]["migrated"])
+        conn = self.db()
+        row = conn.execute("SELECT project_id, workstream_id FROM sessions WHERE id='ses_attach'").fetchone()
+        self.assertEqual(row["project_id"], project_b)
+        self.assertEqual(row["workstream_id"], attached["workstream"]["id"])
+        conn.close()
+
+    def test_update_decide_feedback_and_tag_task_auto_migrate_sessions(self) -> None:
+        other = self.root / "other-work"
+        other.mkdir()
+        for sid in ("ses_up", "ses_dec", "ses_fb", "ses_tag"):
+            self.evolve_json("snapshot", "--session", sid)
+        project_a = self._project_id(self.work)
+        upd = self.evolve_json("session", "update", "--session", "ses_up",
+                               "--objective", "Elsewhere", "--next", "Next elsewhere", "--cwd", other)
+        self.assertEqual(upd["manual"]["objective"], "Elsewhere")
+        dec = self.evolve_json("decide", "Migrated decision", "--session", "ses_dec", "--cwd", other)
+        fb = self.evolve_json("feedback", "add", "--category", "implementation_style",
+                              "--signal", "negative", "--reason", "unnecessary-complexity",
+                              "--summary", "Moved feedback", "--session", "ses_fb", "--cwd", other)
+        tag = self.evolve_json("tag_task", "--session", "ses_tag", "--task-class", "feature-broad",
+                               "--cwd", other)
+        project_b = self._project_id(other)
+        self.assertEqual(dec["project_id"], project_b)
+        self.assertEqual(fb["project_id"], project_b)
+        self.assertEqual(tag["project_id"], project_b)
+        self.assertEqual(tag["task_class"], "feature-broad")
+        conn = self.db()
+        for sid in ("ses_up", "ses_dec", "ses_fb", "ses_tag"):
+            row = conn.execute("SELECT project_id FROM sessions WHERE id=?", (sid,)).fetchone()
+            self.assertEqual(row["project_id"], project_b, sid)
+            snap = conn.execute(
+                "SELECT project_id, workstream_id FROM session_snapshots WHERE session_id=?", (sid,)
+            ).fetchone()
+            self.assertEqual(snap["project_id"], project_b, sid)
+            self.assertIsNone(snap["workstream_id"], sid)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) AS n FROM session_snapshots WHERE session_id=? AND project_id=?",
+                (sid, project_a),
+            ).fetchone()["n"], 0, sid)
+        conn.close()
+
+
 class SnapshotAndGitTests(EvolveTestBase):
     def test_manual_snapshot_dedupe_state_and_git_fields(self) -> None:
         upd = self.evolve_json("session", "update", "--session", "ses_1", "--objective", "Build X",
